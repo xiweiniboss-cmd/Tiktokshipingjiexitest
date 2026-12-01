@@ -77,7 +77,8 @@ async function handleParse(context) {
   const tsSecret = String(env.TURNSTILE_SECRET_KEY || '').trim();
   if (!tsSecret && !turnstileDisabled(env)) return json({ code: -1, msg: '人机验证未配置，暂停解析' }, 503);
   if (tsSecret) {
-    const tsToken = new URL(context.request.url).searchParams.get('turnstile') || '';
+    const tsToken = context.request.headers.get('X-Turnstile-Token') || '';
+    if (!tsToken && new URL(context.request.url).searchParams.has('turnstile')) return json({ code: -1, msg: '请刷新页面后重新完成人机验证' }, 400);
     if (!tsToken) return json({ code: -1, msg: '请先完成人机验证' }, 400);
     const ok = await verifyTurnstile(tsToken, tsSecret, context.request);
     if (!ok) return json({ code: -1, msg: '人机验证未通过，请重试' }, 403);
