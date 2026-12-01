@@ -13,15 +13,17 @@ const json = (obj, status) =>
     },
   });
 
-async function verifyTurnstile(token, secret, ip) {
+async function verifyTurnstile(token, secret, request) {
+  if (token.length > 2048) return false;
   try {
     const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ secret, response: token, remoteip: ip || '' }),
+      body: new URLSearchParams({ secret, response: token, remoteip: request.headers.get('cf-connecting-ip') || '' }),
     });
+    if (!resp.ok) return false;
     const j = await resp.json();
-    return j && j.success === true;
+    return j?.success === true && j.hostname === new URL(request.url).hostname;
   } catch {
     return false;
   }
@@ -101,7 +103,7 @@ async function handleFeedbackSubmit(request, env) {
   const tsSecret = String(env.TURNSTILE_SECRET_KEY || '').trim();
   if (tsSecret) {
     if (!tsToken) return json({ ok: false, error: '请先完成人机验证' }, 400);
-    const tsOk = await verifyTurnstile(tsToken, tsSecret, request.headers.get('cf-connecting-ip') || '');
+    const tsOk = await verifyTurnstile(tsToken, tsSecret, request);
     if (!tsOk) return json({ ok: false, error: '人机验证未通过，请重试' }, 403);
   }
 

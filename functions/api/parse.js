@@ -31,15 +31,17 @@ function extractFirstLink(text) {
   if (!m) return '';
   return m[0].replace(/[),.;!?\]}>»」』】，。；：？！）、]+$/, '');
 }
-async function verifyTurnstile(token, secret, ip) {
+async function verifyTurnstile(token, secret, request) {
+  if (token.length > 2048) return false;
   try {
     const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ secret, response: token, remoteip: ip || '' }),
+      body: new URLSearchParams({ secret, response: token, remoteip: request.headers.get('cf-connecting-ip') || '' }),
     });
+    if (!resp.ok) return false;
     const j = await resp.json();
-    return j && j.success === true;
+    return j?.success === true && j.hostname === new URL(request.url).hostname;
   } catch {
     return false;
   }
@@ -77,7 +79,7 @@ async function handleParse(context) {
   if (tsSecret) {
     const tsToken = new URL(context.request.url).searchParams.get('turnstile') || '';
     if (!tsToken) return json({ code: -1, msg: '请先完成人机验证' }, 400);
-    const ok = await verifyTurnstile(tsToken, tsSecret, context.request.headers.get('cf-connecting-ip') || '');
+    const ok = await verifyTurnstile(tsToken, tsSecret, context.request);
     if (!ok) return json({ code: -1, msg: '人机验证未通过，请重试' }, 403);
   }
 
@@ -86,7 +88,11 @@ async function handleParse(context) {
   const kv = env.FEEDBACK_KV;
   const deviceId = new URL(context.request.url).searchParams.get('deviceId') || '';
   const rl = await rateTake(env, 'tiktok', parseIp);
-  if (!rl.ok) return json({ code: -1, msg: rl.msg }, rl.status);
+  if (!rl.ok) {
+    const response = json({ code: -1, msg: rl.msg }, rl.status);
+    if (rl.retryAfter) response.headers.set('Retry-After', String(rl.retryAfter));
+    return response;
+  }
   plPass(context.request); // 人机验证 + 冷却 + 每日次数都过了：这次解析才记进 D1 parse_log
   const succeed = async (obj) => {
     // 预览卡片（allfeedback「解析记录」）：封面 / 标题 / 类型（TikWM 偶尔给 /video/cover/… 相对路径，补成 tikwm.com 绝对地址）
