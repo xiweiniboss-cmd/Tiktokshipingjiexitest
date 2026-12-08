@@ -1,4 +1,4 @@
-import { rateUsed, RL_DAILY_LIMIT } from '../../lib/rate-limit.js';
+import { confirmFallbackReceipt, rateUsed, RL_DAILY_LIMIT } from '../../lib/rate-limit.js';
 // 每日解析配额查询：GET /api/parse-quota（和解析接口同一个 D1 计数）
 export async function onRequestGet(context) {
   const { request, env } = context;
@@ -9,4 +9,15 @@ export async function onRequestGet(context) {
     JSON.stringify({ ok: true, limit: DAILY_LIMIT, used, remaining: Math.max(0, DAILY_LIMIT - used) }),
     { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } }
   );
+}
+
+export async function onRequestPost({ request, env }) {
+  const headers = { 'Cache-Control': 'no-store' };
+  if (request.headers.get('Origin') !== new URL(request.url).origin) {
+    return Response.json({ ok: false, error: '请求来源无效' }, { status: 403, headers });
+  }
+  const result = await confirmFallbackReceipt(env, request.headers.get('cf-connecting-ip') || '', request.headers.get('X-Parse-Receipt') || '');
+  if (result.retryAfter) headers['Retry-After'] = String(result.retryAfter);
+  return result.ok ? Response.json({ ok: true }, { headers }) :
+    Response.json({ ok: false, error: result.msg }, { status: result.status, headers });
 }

@@ -1,5 +1,5 @@
 import { ipLimitKey } from '../../lib/security.js';
-import { rateTake, turnstileDisabled } from '../../lib/rate-limit.js';
+import { createFallbackReceipt, rateTake, rateConfirm, turnstileDisabled } from '../../lib/rate-limit.js';
 import { createParseLog, plPass, plMeta } from '../../lib/parse-log.js';
 
 // 解析记录 + 拉黑（D1 parse_log，绑定名 PARSE_DB，allfeedback 后台「解析记录」「黑名单」「解析失败」里看）；预览部署不提供解析
@@ -52,6 +52,13 @@ export async function onRequest(context) {
   return pl.wrap(context.request, env, context, () => handleParse(context));
 }
 
+
+function parseRateError(rate, json) {
+  const response = json({ code: -1, msg: rate.msg }, rate.status);
+  if (rate.retryAfter) response.headers.set('Retry-After', String(rate.retryAfter));
+  return response;
+}
+
 async function handleParse(context) {
   const rawInput = new URL(context.request.url).searchParams.get('url') || '';
   // 用户常贴整段分享文字：先抽第一条链接，再走域名白名单
@@ -84,18 +91,16 @@ async function handleParse(context) {
     if (!ok) return json({ code: -1, msg: '人机验证未通过，请重试' }, 403);
   }
 
-  // 频控：冷却 60 秒 + 每 IP 每天 20 次。解析前原子占坑（D1），并发打不穿，失败也算一次
+  // 频控：先记录冷却，成功后再计入日额度
   const parseIp = context.request.headers.get('cf-connecting-ip') || '';
   const kv = env.FEEDBACK_KV;
   const deviceId = new URL(context.request.url).searchParams.get('deviceId') || '';
   const rl = await rateTake(env, 'tiktok', parseIp);
-  if (!rl.ok) {
-    const response = json({ code: -1, msg: rl.msg }, rl.status);
-    if (rl.retryAfter) response.headers.set('Retry-After', String(rl.retryAfter));
-    return response;
-  }
+  if (!rl.ok) return parseRateError(rl, json);
   plPass(context.request); // 人机验证 + 冷却 + 每日次数都过了：这次解析才记进 D1 parse_log
   const succeed = async (obj) => {
+    const completed = await rateConfirm(env, rl);
+    if (!completed.ok) return parseRateError(completed, json);
     // 预览卡片（allfeedback「解析记录」）：封面 / 标题 / 类型（TikWM 偶尔给 /video/cover/… 相对路径，补成 tikwm.com 绝对地址）
     try {
       const d = (obj && obj.data) || {};
@@ -220,7 +225,9 @@ async function handleParse(context) {
   } catch (e) {}
 
   // TikWM 这次没从服务端拿到结果：告诉前端改由浏览器直接调 TikWM（用户自己的 IP，有自己的额度）
-  const fallback = tikwmOk ? {} : { client_fallback: 'tikwm', url: target };
+  // 浏览器沿用原来的兜底通道，拿到结果后凭一次性凭据确认成功次数。
+  const receipt = tikwmOk ? null : await createFallbackReceipt(env, rl);
+  const fallback = receipt ? { client_fallback: 'tikwm', url: target, receipt } : {};
   if (unverified) {
     // 拿到了视频信息，但没有一个下载地址能读到数据：明确报错，别让调用方拿着坏链接去下载
     return json({ code: -2, msg: '找到了视频，但下载地址暂时都不可用，请稍后重新解析', ...fallback });
