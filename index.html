@@ -647,7 +647,15 @@ var deviceId = (function(){
           catch(e){ throw new Error('服务器返回异常，可能是网络被拦截，请稍后重试'); }
           if((j.code !== 0 || !j.data) && j.client_fallback === 'tikwm' && j.url){
             // 服务端那边 TikWM 额度用完了：用浏览器（用户自己的 IP）直接调一次 TikWM
-            return tikwmFromBrowser(j.url).catch(function(){ throw new Error(j.msg || '解析失败'); });
+            return tikwmFromBrowser(j.url).catch(function(){ throw new Error(j.msg || '解析失败'); })
+              .then(function(data){
+                return fetch('/api/parse-quota', { method: 'POST', headers: { 'X-Parse-Receipt': j.receipt || '' } })
+                  .then(function(response){ return response.json(); })
+                  .then(function(quota){
+                    if (!quota.ok) throw new Error(quota.error || '解析额度确认失败');
+                    return data;
+                  });
+              });
           }
           if(j.code !== 0 || !j.data){ throw new Error(j.msg || '解析失败'); }
           return j.data;
