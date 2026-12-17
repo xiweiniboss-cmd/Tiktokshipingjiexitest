@@ -73,6 +73,7 @@ async function page(t, initial = counts(1), time = '12:00:00') {
   });
 }
 
+const parseTimeoutMs = 210000;
 const getQuota = 'GET /api/parse-quota';
 const parse = 'GET /api/parse';
 function pending({ signal }) {
@@ -145,7 +146,10 @@ for (const outcome of ['release', 'commit']) {
     const p = await page(t);
     p.snapshot = counts(2);
     await p.submit(pending);
-    await p.tick(40000);
+    await p.tick(parseTimeoutMs - 1);
+    assert.deepEqual(p.requests, [getQuota, parse]);
+    await p.tick(1);
+    assert.deepEqual(p.requests, [getQuota, parse, getQuota]);
     assert.equal(p.value(), String(limit - 2));
     assert.match(p.note(), /结算.*未确认/);
     await p.tick(30000);
@@ -344,4 +348,46 @@ test('local link rejection makes no requests', async t => {
   p.input.value = 'https://example.org/invalid';
   await p.submit();
   assert.deepEqual(p.requests, [getQuota]);
+});
+
+test('slow success before the parse deadline renders once and clears the timer', async t => {
+  const p = await page(t);
+  const reply = Promise.withResolvers();
+  let signal;
+  await p.submit(options => {
+    signal = options.signal;
+    return Promise.race([reply.promise, pending(options)]);
+  });
+  await p.tick(parseTimeoutMs - 1);
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(p.requests, [getQuota, parse]);
+  p.snapshot = counts(2);
+  reply.resolve(success());
+  await flush();
+  assert.equal(p.rendered, 1);
+  assert.equal(p.value(), String(limit - 2));
+  assert.equal(p.note(), '');
+  await p.tick(1);
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(p.requests, [getQuota, parse, getQuota]);
+});
+
+test('slow server fallback and pending receipt share one deadline without replay', async t => {
+  const p = await page(t);
+  const response = Promise.withResolvers();
+  p.redeem = pending;
+  await p.submit(options => Promise.race([response.promise, pending(options)]));
+  await p.tick(150000);
+  response.resolve(Response.json({ code: -1, client_fallback: 'tikwm', url: link, receipt: 'once' }));
+  await flush();
+  const submitted = [getQuota, parse, 'GET https://www.tikwm.com/api/', 'POST /api/parse-quota'];
+  await p.tick(parseTimeoutMs - 150000 - 1);
+  assert.deepEqual(p.requests, submitted);
+  p.snapshot = counts(2);
+  await p.tick(1);
+  assert.equal(p.rendered, 0);
+  assert.equal(p.value(), String(limit - 2));
+  assert.match(p.note(), /结算.*未确认/);
+  await p.tick(parseTimeoutMs);
+  assert.deepEqual(p.requests, [...submitted, getQuota]);
 });

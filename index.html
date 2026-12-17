@@ -827,9 +827,12 @@ const quotaSync = (() => {
     refresh();
   }
 
+  // 短链与 RapidAPI、双域 TikWM、网页抓取及各通道探测合计约 160 秒，另留浏览器兜底和核销时间。
+  const parseTimeoutMs = 210000;
+
   // 仅在本地校验和人机验证通过后创建。读完响应体之前，结算结果仍未知。
   function begin(controller = new AbortController()) {
-    const timer = setTimeout(() => controller.abort(), 40000);
+    const timer = setTimeout(() => controller.abort(), parseTimeoutMs);
     let unknown = true;
     return {
       signal: controller.signal,
