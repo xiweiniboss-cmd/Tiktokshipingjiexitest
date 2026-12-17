@@ -142,6 +142,7 @@ function jxParseHeaders(h) {
     </div>
     <p class="jx-quota">今日剩余 <b id="quotaCount">-</b> 次</p>
   </header>
+  <small id="quotaNote" role="status"></small>
 
   <section class="jx-hero">
     <div class="jx-lead">
@@ -610,9 +611,9 @@ var deviceId = (function(){
     parseBtn.disabled = false;
   }
 
-  function tikwmFromBrowser(link){
+  function tikwmFromBrowser(link, signal){
     var abs = function(u){ return (typeof u === 'string' && /^\/[^/]/.test(u)) ? 'https://www.tikwm.com' + u : u; };
-    return fetch('https://www.tikwm.com/api/?hd=1&url=' + encodeURIComponent(link), { referrerPolicy: 'no-referrer' })
+    return fetch('https://www.tikwm.com/api/?hd=1&url=' + encodeURIComponent(link), { signal, referrerPolicy: 'no-referrer' })
       .then(function(r){ return r.json(); })
       .then(function(t){
         if(!t || t.code !== 0 || !t.data) throw new Error('tikwm ' + (t && t.code));
@@ -651,7 +652,8 @@ var deviceId = (function(){
     if (typeof deviceId !== 'undefined' && deviceId) apiUrl += '&deviceId=' + encodeURIComponent(deviceId);
     var headers = jxParseHeaders();
     if (tsToken) headers['X-Turnstile-Token'] = tsToken;
-    return fetch(apiUrl, { headers: headers })
+    const attempt = quotaSync.begin();
+    return fetch(apiUrl, { signal: attempt.signal, headers: headers })
       .then(function(r){
         return r.text().then(function(t){
           var j;
@@ -659,16 +661,21 @@ var deviceId = (function(){
           catch(e){ throw new Error('服务器返回异常，可能是网络被拦截，请稍后重试'); }
           if((j.code !== 0 || !j.data) && j.client_fallback === 'tikwm' && j.url){
             // 服务端那边 TikWM 额度用完了：用浏览器（用户自己的 IP）直接调一次 TikWM
-            return tikwmFromBrowser(j.url).catch(function(){ throw new Error(j.msg || '解析失败'); })
+            return tikwmFromBrowser(j.url, attempt.signal).catch(function(){ throw new Error(j.msg || '解析失败'); })
               .then(function(data){
-                return fetch('/api/parse-quota', { method: 'POST', headers: { 'X-Parse-Receipt': j.receipt || '' } })
-                  .then(function(response){ return response.json(); })
+                return fetch('/api/parse-quota', { method: 'POST', signal: attempt.signal, headers: { 'X-Parse-Receipt': j.receipt || '' } })
+                  .then(async function(response){
+                    const quota = await response.json();
+                    attempt.received(response, typeof quota?.ok === 'boolean');
+                    return quota;
+                  })
                   .then(function(quota){
                     if (!quota.ok) throw new Error(quota.error || '解析额度确认失败');
                     return data;
                   });
               });
           }
+          attempt.received(r, Number.isInteger(j.code) && (j.code !== 0 || j.data));
           if(j.code !== 0 || !j.data){ throw new Error(j.msg || '解析失败'); }
           return j.data;
         });
@@ -685,12 +692,11 @@ var deviceId = (function(){
           var n = parseInt(el.textContent, 10);
           if (!isNaN(n)) el.textContent = n + 1;
         } catch(e){}
-        try { refreshQuota(); } catch(e){}
       })
       .catch(function(e){
         loading.style.display = 'none';
         showError('解析失败：' + (e.message || '网络错误') + '\n请确认链接有效，或稍后重试。');
-      }).finally(function(){ JxTsParse.remove(); });
+      }).finally(function(){ attempt.finish(); JxTsParse.remove(); });
     }, function(e){
       showError(String((e && e.message) || '人机验证未完成，请再点一次'));
     });
@@ -755,14 +761,95 @@ var deviceId = (function(){
 })();
 
 // 每日解析配额显示
-function refreshQuota(){
-  var el = document.getElementById('quotaCount');
-  if (!el) return;
-  fetch('/api/parse-quota').then(function(r){ return r.json(); }).then(function(j){
-    el.textContent = j && j.ok && typeof j.remaining === 'number' ? j.remaining : '-';
-  }).catch(function(){ el.textContent = '-'; });
-}
-refreshQuota();
+const quotaSync = (() => {
+  const count = document.getElementById('quotaCount');
+  const note = document.getElementById('quotaNote');
+  const dayMs = 86400000, offset = 8 * 3600000;
+  const day = (now = Date.now()) => Math.floor((now + offset) / dayMs);
+  let quotaRefresh = 0, active, snapshot, lastAttempt, midnight;
+  let failed = false, settlementUnknown = false;
+
+  function render() {
+    const today = snapshot?.day === day();
+    count.textContent = today ? String(snapshot.remaining) : '-';
+    note.textContent = (today ? '' : '今日额度未知。') + (failed ? '额度可能未同步。' : '') +
+      (settlementUnknown ? '此前解析结算未确认，次数仅为快照。' : '');
+  }
+
+  function valid(data) {
+    if (data?.ok !== true) return false;
+    const { limit, used, remaining } = data;
+    return Number.isSafeInteger(limit) && limit > 0 &&
+      Number.isSafeInteger(used) && used >= 0 && used <= limit &&
+      Number.isSafeInteger(remaining) && remaining === limit - used;
+  }
+
+  async function refresh(afterParse = false) {
+    const now = Date.now(), today = day(now);
+    // 恢复事件可合并。解析结束或跨日必须越过之前发出的查询。
+    if (!afterParse && lastAttempt !== undefined && day(lastAttempt) === today) {
+      const age = now - lastAttempt;
+      // BFCache 可能暂停超时计时器，恢复时不再等待已过期的在途请求。
+      const windowMs = active || failed || settlementUnknown ? 30000 : 60000;
+      if (age >= 0 && age < windowMs) return;
+    }
+    const current = ++quotaRefresh;
+    lastAttempt = now;
+    active?.abort();
+    const controller = new AbortController();
+    active = controller;
+    const timer = setTimeout(() => controller.abort(), 12000);
+    render();
+    try {
+      const response = await fetch('/api/parse-quota', {
+        method: 'GET', cache: 'no-store', signal: controller.signal
+      });
+      const data = response.ok && await response.json();
+      if (current !== quotaRefresh || today !== day()) return;
+      failed = controller.signal.aborted || !valid(data);
+      if (!failed) snapshot = { day: today, remaining: data.remaining };
+    } catch {
+      if (current === quotaRefresh && today === day()) failed = true;
+    } finally {
+      clearTimeout(timer);
+      if (current === quotaRefresh) {
+        active = undefined;
+        render();
+        if (today !== day()) resume();
+      }
+    }
+  }
+
+  function resume() {
+    clearTimeout(midnight);
+    if (document.hidden) return;
+    midnight = setTimeout(resume, dayMs - (Date.now() + offset) % dayMs);
+    refresh();
+  }
+
+  // 仅在本地校验和人机验证通过后创建。读完响应体之前，结算结果仍未知。
+  function begin(controller = new AbortController()) {
+    const timer = setTimeout(() => controller.abort(), 40000);
+    let unknown = true;
+    return {
+      signal: controller.signal,
+      received(response, recognized) {
+        unknown = !recognized || response.status === 408 || response.status >= 500;
+      },
+      finish() {
+        clearTimeout(timer);
+        // GET 只能确认当时的余额，不能追认较早请求的最终结算。
+        if (unknown || controller.signal.aborted) settlementUnknown = true;
+        refresh(true);
+      }
+    };
+  }
+
+  document.addEventListener('visibilitychange', resume);
+  window.addEventListener('pageshow', resume);
+  resume();
+  return { begin };
+})();
 </script>
 
 <script>
