@@ -59,6 +59,24 @@ function parseRateError(rate, json) {
   return response;
 }
 
+// 只有非关键统计可在响应后完成。额度和计费仍须同步确认。
+async function recordParseStats(kv, cf, ip, deviceId) {
+  const cc = String(cf.country || 'XX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'XX';
+  const entry = { t: Date.now(), ip, dev: deviceId || '', cc, region: cf.region || '', city: cf.city || '' };
+  async function increment(key) {
+    const current = Number((await kv.get(key)) || 0);
+    await kv.put(key, String(current + 1));
+  }
+  async function history() {
+    const key = 'parsehist_tiktok';
+    const raw = await kv.get(key);
+    let list;
+    try { list = JSON.parse(raw || '[]'); } catch {}
+    await kv.put(key, JSON.stringify([entry, ...(Array.isArray(list) ? list.slice(0, 19) : [])]));
+  }
+  await Promise.allSettled([increment('stats_parse_tiktok'), increment('geoparse_tiktok_' + cc), history()]);
+}
+
 async function handleParse(context) {
   const rawInput = new URL(context.request.url).searchParams.get('url') || '';
   // 用户常贴整段分享文字：先抽第一条链接，再走域名白名单
@@ -110,40 +128,10 @@ async function handleParse(context) {
       if (!cover && typeof imgs[0] === 'string') cover = imgs[0];
       plMeta(context.request, { cover, title: d.title, media: imgs.length ? (imgs.length > 1 ? 'images' : 'image') : 'video' });
     } catch {}
-    // 本站解析次数统计（仅成功计数）
     if (kv) {
-      try {
-        const cur = Number((await kv.get('stats_parse_tiktok')) || 0);
-        await kv.put('stats_parse_tiktok', String(cur + 1));
-      } catch {}
-    }
-    // 解析者归属地分布（按站点+国家聚合）
-    if (kv) {
-      try {
-        const cf = context.request.cf || {};
-        const cc = String(cf.country || 'XX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'XX';
-        const gk = 'geoparse_tiktok_' + cc;
-        const gc = Number((await kv.get(gk)) || 0);
-        await kv.put(gk, String(gc + 1));
-      } catch {}
-    }
-    // 最近解析记录（保留最近 20 条）
-    if (kv) {
-      try {
-        const cf2 = context.request.cf || {};
-        let hist = [];
-        try { hist = JSON.parse((await kv.get('parsehist_tiktok')) || '[]'); } catch {}
-        if (!Array.isArray(hist)) hist = [];
-        hist.unshift({
-          t: Date.now(),
-          ip: parseIp,
-          dev: deviceId || '',
-          cc: String(cf2.country || 'XX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'XX',
-          region: cf2.region || '',
-          city: cf2.city || '',
-        });
-        await kv.put('parsehist_tiktok', JSON.stringify(hist.slice(0, 20)));
-      } catch {}
+      const stats = recordParseStats(kv, context.request.cf || {}, parseIp, deviceId);
+      if (context?.waitUntil) context.waitUntil(stats);
+      else await stats;
     }
     return json(obj);
   };
@@ -272,7 +260,13 @@ async function probeMedia(url, timeoutMs = 8000) {
       try { if (r.body) await r.body.cancel(); } catch {}
       const ct = String(r.headers.get('content-type') || '');
       const ok = (r.status === 200 || r.status === 206) && !/html|json|text\//i.test(ct);
-      return { ok, status: r.status, host };
+      // 只复用胜出地址的完整大小，绝不把 206 的分片长度当作总长。
+      const range = /^bytes 0-(\d+)\/(\d+)$/i.exec(r.headers.get('content-range') || '');
+      const bytes = r.status === 206
+        ? (range && Number(range[1]) < Number(range[2]) ? Number(range[2]) : 0)
+        : Number(r.headers.get('content-length'));
+      const size = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+      return { ok, status: r.status, host, size };
     }
     return { ok: false, status: 'hops', host };
   } catch (e) {
@@ -297,6 +291,7 @@ async function verifyPlayable(data, source) {
     const p = await probeMedia(u, left);
     log.push(p.host + ':' + p.status);
     if (p.ok) {
+      data._verifiedSize = p.size;
       good.push(u);
       break; // 有一个能用就够了，剩下的不再逐个打（省时间），原样留作备选
     }

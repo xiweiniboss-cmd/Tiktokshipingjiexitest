@@ -66,6 +66,11 @@
   }
   #iosHint b { color: var(--jx-text); font-weight: 500; }
 </style>
+<link rel="stylesheet" href="/skins.css">
+<link rel="stylesheet" href="/coast.css">
+<script src="/skins.js?v=perf1"></script>
+<script defer src="/video-save.js?v=1"></script>
+<script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
 var jxDeviceUuid = (function () {
@@ -125,11 +130,6 @@ function jxParseHeaders(h) {
   return h;
 }
 </script>
-<link rel="stylesheet" href="/skins.css">
-<script src="/skins.js"></script>
-<script defer src="/closure-motion.js"></script>
-<link rel="stylesheet" href="/coast.css">
-<script defer src="/coast.js?v=auto1"></script>
 </head>
 <body>
   <div class="coast-only coast-scene">
@@ -262,17 +262,17 @@ function jxParseHeaders(h) {
     <div class="title" id="vTitle"></div>
     <div id="vAuthor"></div>
     <div id="mediaBox">
-      <video id="preview" controls playsinline preload="metadata" referrerpolicy="no-referrer" style="display:none"></video>
+      <video id="preview" controls playsinline preload="none" referrerpolicy="no-referrer" style="display:none"></video>
       <div class="grid" id="imgGrid" style="display:none"></div>
     </div>
     <div id="videoBtns" style="display:none">
       <div class="sizeline" id="sizeLine" style="display:none">文件大小：<span id="sizeVal"></span></div>
       <div class="sizenote" id="sizeNote" style="display:none" role="status"></div>
       <button type="button" class="btn" id="dlBtn">下载无水印视频</button>
-      <div class="dlsent" id="dlSent" style="display:none" role="status">已交给浏览器下载，请在浏览器的下载列表里查看进度。</div>
+      <div class="dlsent" id="dlSent" style="display:none" role="status">已交给浏览器下载，请在下载列表查看进度。iPhone 可在「文件」中打开视频，点分享 → 存储视频。</div>
       <div class="dlprog" id="dlProg">
         <div class="track"><div class="bar" id="dlProgBar"></div></div>
-        <div class="txt" id="dlProgTxt">准备下载…</div>
+        <div class="txt" id="dlProgTxt" aria-live="polite">准备下载…</div>
       </div>
       <button type="button" class="btn" id="saveBtn" style="display:none" onclick="window.__saveFile()">下载完成，点这里保存</button>
       <button type="button" class="btn ghost" id="dlHdBtn" style="display:none">下载高清视频</button>
@@ -283,7 +283,7 @@ function jxParseHeaders(h) {
       </div>
     </div>
     <div class="hint" id="iosHint" style="display:none">
-      iPhone 用户：点「下载」会自动尝试保存；若不成功，<b>长按上方视频，保存到照片</b>，同样是无水印原视频，这是最稳的方法。
+      iPhone 下载完成后，在分享菜单中选「存储视频」。若菜单未打开，请点「保存视频」。
     </div>
   </div>
 
@@ -351,7 +351,7 @@ var deviceId = (function(){
   }
   function hideError(){ errorMsg.style.display = 'none'; errorMsg.textContent = ''; }
 
-  /* 人机验证（懒加载）：首屏不加载 Turnstile，用户第一次点「开始解析」（或打开反馈）时才拉脚本并渲染。
+  /* 人机验证（懒加载）：首屏不加载 Turnstile，输入时预取脚本，提交时才渲染。
      站点公钥从 /api/turnstile-key 取；后端没配公钥时返回空，这里就直接放行（后端也不会校验）。
      脚本全页只加载一次（重复引入会卡死组件）；每个需要验证的位置用 JxTs.make() 各自一个组件。 */
   var JxTs = (function(){
@@ -422,6 +422,12 @@ var deviceId = (function(){
   })();
   
   var JxTsParse = JxTs.make('tsParseWidget');
+  // 只预热公钥和脚本，不提前渲染验证组件或提交链接。
+  function warmVerification(){
+    JxTs.siteKey().then(function(key){ if(key) return JxTs.script(); }).catch(function(){});
+  }
+  document.getElementById('urlInput').addEventListener('focus', warmVerification, { once: true });
+  document.getElementById('pasteBtn').addEventListener('pointerdown', warmVerification, { once: true });
 
   $('pasteBtn').onclick = function(){
     if (navigator.clipboard && navigator.clipboard.readText) {
@@ -442,29 +448,35 @@ var deviceId = (function(){
     return fetch(url, fetchOpts || {}).then(function(res){
       if(!res.ok) throw new Error('HTTP ' + res.status);
       var total = parseInt(res.headers.get('Content-Length') || '0', 10) || 0;
+      if (res.status === 206 || res.headers.get('Content-Range')) throw new Error('只收到了部分文件，请重试');
+      if (res.headers.get('Content-Encoding') && res.headers.get('Content-Encoding') !== 'identity') total = 0;
       var ctype = res.headers.get('Content-Type') || 'video/mp4';
       if(!res.body || !res.body.getReader) return res.blob();
       var reader = res.body.getReader();
       var chunks = [];
       var received = 0;
+      var nextPaint = 0;
       onProgress(0, total);
       function pump(){
         return reader.read().then(function(r){
           if(r.done){
             try{ reader.releaseLock(); }catch(e){}
+            if (total && received !== total) throw new Error('视频下载不完整，请重试');
             return new Blob(chunks, { type: ctype });
           }
           chunks.push(r.value);
           received += r.value.byteLength || r.value.length || 0;
-          onProgress(received, total);
+          if (Date.now() >= nextPaint || received === total) {
+            nextPaint = Date.now() + 80;
+            onProgress(received, total);
+          }
           return pump();
         });
       }
       return pump();
     });
   }
-  // 下载完成后保存：iPhone 的分享菜单必须由“点击”直接触发，下载几十秒后再自动调用会被系统静默拒绝，
-  // 所以自动尝试一次，失败就亮出「点这里保存」按钮让用户再点一下（新的点击一定能弹出）。
+  // 苹果设备优先显示保存弹窗。组件未加载时保留原有分享和手动保存路径。
   var _pendingFile = null;
   function __hkMime(name, t){
     if (/\.m4a$/i.test(name)) return 'audio/mp4';
@@ -490,6 +502,7 @@ var deviceId = (function(){
   }
   function __hkHideBtn(){ _pendingFile = null; var b = document.getElementById('saveBtn'); if (b) b.style.display = 'none'; }
   function __hkSaveFile(file, fromTap){
+    if (!fromTap && window.JxVideoSave?.present(file)) { __hkHideBtn(); return; }
     if (__hkCanShare(file)) {
       return navigator.share({ files: [file], title: file.name }).then(__hkHideBtn).catch(function(e){
         if (e && e.name === 'AbortError') { if (!fromTap) __hkShowBtn(file); return; }
@@ -514,12 +527,12 @@ var deviceId = (function(){
     var txt = document.getElementById('dlProgTxt');
     wrap.style.display = 'block';
     if(total > 0){
-      var pct = Math.min(100, Math.round(received / total * 100));
+      var pct = Math.min(99, Math.floor(received / total * 100));
       bar.style.width = pct + '%';
       bar.style.opacity = '';
       txt.textContent = '下载中 ' + pct + '%（' + fmtMB(received) + ' / ' + fmtMB(total) + '）';
     }else{
-      bar.style.width = '100%';
+      bar.style.width = '0%';
       bar.style.opacity = '.4';
       txt.textContent = '下载中，已接收 ' + fmtMB(received) + '…';
     }
@@ -534,7 +547,7 @@ var deviceId = (function(){
   }
   function hideDlProg(){ var w = document.getElementById('dlProg'); if(w) w.style.display = 'none'; }
 
-  // —— 大文件：先经本站 /api/dl 探测大小（Range: bytes=0-0），大于 BIG_DL 或大小未知的交给浏览器原生下载 ——
+  // —— 大文件：先经本站 /api/dl 探测大小（Range: bytes=0-0），大于 BIG_DL 的交给浏览器原生下载 ——
   // 原生下载只用同源 /api/dl（带 attachment）；直连 TikTok CDN 的地址交给 <a> 在 iPhone 上只会打开播放，绝不用。
   // 探测全部失败：退回原来的「直连 → 代理」读进内存的路径；那条也全失败才报错。
   var BIG_DL = 100 * 1048576, HUGE_FILE = 500 * 1048576, PROBE_TIMEOUT = 8000;
@@ -587,12 +600,15 @@ var deviceId = (function(){
     $('iosHint').style.display = 'none';
   }
   var _probeCache = {};
-  function probeOnce(url, filename, altUrls){
+  function probeOnce(url, filename, altUrls, verifiedSize){
     var key = [url].concat(altUrls || []).join('\n');
+    if(Number.isSafeInteger(verifiedSize) && verifiedSize > 0){
+      _probeCache[key] = Promise.resolve({href: dlProxy(url, filename), size: verifiedSize});
+    }
     if(!_probeCache[key]) _probeCache[key] = probeCandidates(url, filename, altUrls);
     return _probeCache[key];
   }
-  // 视频下载入口：探测到大文件 / 大小未知 → 原生下载同源代理；小文件 → 原来的内存路径；探测全失败 → 原来的内存路径
+  // 视频下载入口：大小未知限量读取，大文件使用同源代理原生下载；小文件 → 原来的内存路径；探测全失败 → 原来的内存路径
   function smartDownload(url, filename, altUrls){
     hideError();
     $('dlSent').style.display = 'none';
@@ -600,6 +616,7 @@ var deviceId = (function(){
     probeOnce(url, filename, altUrls).then(function(p){
       resetParseBtn();
       if(p) showSize(p.size);
+      if(p && p.size === null && window.JxVideoSave?.start(p.href, filename)) return;
       if(p && (p.size === null || p.size > BIG_DL)){ nativeDownload(p.href, filename); return; }
       downloadFile(url, filename, altUrls);
     }, function(){ resetParseBtn(); downloadFile(url, filename, altUrls); });
@@ -669,6 +686,7 @@ var deviceId = (function(){
         if(Array.isArray(d.images)) d.images = d.images.map(abs);
         if(!d.images || !d.images.length){
           if(!d.play) throw new Error('no play');
+          delete d._verifiedSize; // 浏览器兜底没有本站探测结果
           // 不用 wmplay（带水印）；TikWM 自家 media 地址刚解析过，会跳到新签的直链
           var alts = [d.hdplay, d.id ? 'https://www.tikwm.com/video/media/play/' + encodeURIComponent(String(d.id)) + '.mp4' : ''];
           d.play_alts = alts.filter(function(u, i, a){ return u && u !== d.play && u !== d.wmplay && a.indexOf(u) === i; });
@@ -754,6 +772,7 @@ var deviceId = (function(){
   }).catch(function(){});
 
   function renderResult(d){
+    _probeCache = {};
     result.style.display = 'block';
     $('vTitle').textContent = d.title || 'TikTok 视频';
     var author = (d.author && d.author.nickname) ? d.author.nickname : '';
@@ -788,8 +807,8 @@ var deviceId = (function(){
       preview.src = d.play;
       preview.poster = d.cover || d.origin_cover || '';
       $('dlBtn').onclick = function(){ smartDownload(d.play, fileName(d.id, 'mp4'), d.play_alts); };
-      // 解析完就探测一次大小（经本站代理，只取 1 字节），显示在结果卡上
-      probeOnce(d.play, fileName(d.id, 'mp4'), d.play_alts).then(function(p){ if(p && result.style.display !== 'none'){ showSize(p.size); if(p.size === null || p.size > BIG_DL) $('iosHint').style.display = 'none'; } }, function(){});
+      // 优先复用本站验证过的大小，缺失时再探测。
+      probeOnce(d.play, fileName(d.id, 'mp4'), d.play_alts, d._verifiedSize).then(function(p){ if(p && result.style.display !== 'none'){ showSize(p.size); if(p.size === null || p.size > BIG_DL) $('iosHint').style.display = 'none'; } }, function(){});
       if(d.hdplay){
         $('dlHdBtn').style.display = 'block';
         $('dlHdBtn').onclick = function(){ smartDownload(d.hdplay, fileName(d.id + '_hd', 'mp4')); };
@@ -1176,7 +1195,7 @@ window.showOriginalWork = function (source, data) {
 })();
 </script>
 
-<script src="/pet-chat.js" data-site="tiktok" data-input="urlInput"></script>
+<script defer src="/pet-chat.js" data-site="tiktok" data-input="urlInput"></script>
 <script>
 (function () {
   function openComplaint() {

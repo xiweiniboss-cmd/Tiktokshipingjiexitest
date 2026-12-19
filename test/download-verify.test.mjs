@@ -84,3 +84,18 @@ test('TikWM 日限额用完：不重试，返回 client_fallback 让浏览器自
   assert.equal(j.client_fallback, 'tikwm');
   assert.equal(j.url, 'https://www.tiktok.com/@a/video/7123');
 });
+
+test('only the verified candidate supplies file size; never use the partial body length', async () => {
+  for (const [range, expected] of [['bytes 0-1023/8123456',8123456],['bytes 0-1023/*',null],['bytes 0-1023/23',null]]) {
+    const j = await parseWith(sqliteD1(), u => {
+      if (u.includes('tikwm.com/api/')) return Response.json({code:0,data:{
+        id:'7123', play:'https://v16m.tiktokcdn.com/video.mp4', _verifiedSize:123
+      }});
+      return new Response(new Uint8Array(1024),{status:206,headers:{
+        'content-type':'video/mp4','content-length':'1024','content-range':range
+      }});
+    });
+    assert.equal(j.code,0);
+    assert.equal(j.data._verifiedSize,expected);
+  }
+});
