@@ -247,7 +247,7 @@ async function probeMedia(url, timeoutMs = 8000) {
       host = u.hostname;
       if (u.protocol !== 'https:' || !mediaHostAllowed(host)) return { ok: false, status: 'host', host };
       const r = await fetch(u.toString(), {
-        headers: { 'User-Agent': MOBILE_UA, Referer: 'https://www.tiktok.com/', Range: 'bytes=0-1023' },
+        headers: { 'User-Agent': MOBILE_UA, Referer: 'https://www.tiktok.com/', Range: 'bytes=0-1023', 'Accept-Encoding':'identity' },
         redirect: 'manual',
         signal: ctrl.signal,
       });
@@ -266,7 +266,7 @@ async function probeMedia(url, timeoutMs = 8000) {
         ? (range && Number(range[1]) < Number(range[2]) ? Number(range[2]) : 0)
         : Number(r.headers.get('content-length'));
       const size = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
-      return { ok, status: r.status, host, size };
+      return { ok, status:r.status, host, size, etag:r.status === 206 ? r.headers.get('etag') : null };
     }
     return { ok: false, status: 'hops', host };
   } catch (e) {
@@ -292,6 +292,7 @@ async function verifyPlayable(data, source) {
     log.push(p.host + ':' + p.status);
     if (p.ok) {
       data._verifiedSize = p.size;
+      data._verifiedETag = p.etag || null;
       good.push(u);
       break; // 有一个能用就够了，剩下的不再逐个打（省时间），原样留作备选
     }

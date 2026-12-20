@@ -69,7 +69,7 @@
 <link rel="stylesheet" href="/skins.css">
 <link rel="stylesheet" href="/coast.css">
 <script src="/skins.js?v=perf1"></script>
-<script defer src="/video-save.js?v=2"></script>
+<script defer src="/video-save.js?v=3"></script>
 <script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
@@ -468,9 +468,14 @@ var deviceId = (function(){
   }
   window.addEventListener('pagehide', clearMedia);
 
-  async function fetchBlobProgress(url, onProgress, fetchOpts){
+  async function fetchBlobProgress(url, onProgress, fetchOpts, videoOptions){
     if (typeof AbortController === 'undefined') return null;
     var controller = new AbortController();
+    if (videoOptions && window.JxVideoSave?.readVideo) {
+      var cancel = cancelRead = function(){ controller.abort(); };
+      try { return await window.JxVideoSave.readVideo(url, controller.signal, onProgress, videoOptions); }
+      finally { if (cancelRead === cancel) cancelRead = null; }
+    }
     var reader, res, timer, complete = false;
     function stop(){
       if (controller.signal.aborted) return;
@@ -525,7 +530,7 @@ var deviceId = (function(){
     }
   }
   // 苹果设备优先显示保存弹窗。组件未加载时保留原有分享和手动保存路径。
-  var _pendingFile = null;
+  var _pendingFile = null, pendingKey = null;
   function __hkMime(name, t){
     if (/\.m4a$/i.test(name)) return 'audio/mp4';
     if (/\.mp4$/i.test(name)) return 'video/mp4';
@@ -548,7 +553,7 @@ var deviceId = (function(){
     btn.style.display = 'block';
     btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
-  function __hkHideBtn(){ _pendingFile = null; var b = document.getElementById('saveBtn'); if (b) b.style.display = 'none'; }
+  function __hkHideBtn(){ pendingKey = _pendingFile = null; var b = document.getElementById('saveBtn'); if (b) b.style.display = 'none'; }
   function __hkSaveFile(file, fromTap){
     if (!fromTap) __hkShowBtn(file);
     function discard(){ if (_pendingFile === file) __hkHideBtn(); }
@@ -612,7 +617,7 @@ var deviceId = (function(){
       else if(res.status === 200){ var cl = Number(res.headers.get('Content-Length')); if(cl > 0) size = cl; }
       try { res.body?.cancel()?.catch(function(){}); } catch(e){}
       if(!(res.status === 200 || res.status === 206) || /json|html|text\//i.test(ct)) throw new Error('HTTP ' + res.status);
-      return { href: href, size: (isFinite(size) && size > 0) ? size : null };
+      return { href: href, etag: res.status === 206 ? res.headers.get('ETag') : null, size: (isFinite(size) && size > 0) ? size : null };
     }).finally(function(){ clearTimeout(timer); probesActive.delete(ctrl); });
   }
   // 依次探测各候选地址的代理链接，返回第一个能用的 { href, size }；全部失败返回 null
@@ -649,33 +654,38 @@ var deviceId = (function(){
     $('iosHint').style.display = 'none';
   }
   var _probeCache = {};
-  function probeOnce(url, filename, altUrls, verifiedSize){
+  function probeOnce(url, filename, altUrls, verifiedSize, etag){
     var key = JSON.stringify([url, filename, altUrls]);
     if(Number.isSafeInteger(verifiedSize) && verifiedSize > 0){
-      _probeCache[key] = Promise.resolve({href: dlProxy(url, filename), size: verifiedSize});
+      _probeCache[key] = Promise.resolve({href: dlProxy(url, filename), size: verifiedSize, etag:etag});
     }
     if(!_probeCache[key]) _probeCache[key] = probeCandidates(url, filename, altUrls);
     return _probeCache[key];
   }
   // 视频下载入口：大小未知限量读取，大文件使用同源代理原生下载；小文件 → 原来的内存路径；探测全失败 → 原来的内存路径
   function smartDownload(url, filename, altUrls, trigger){
-    var version = changeMedia(JSON.stringify([url, filename, altUrls]));
+    var key = JSON.stringify([url, filename, altUrls]);
+    if (_pendingFile && pendingKey === key) return window.__saveFile();
+    var version = changeMedia(key);
     hideError();
     $('dlSent').style.display = 'none';
     checkingSize = true;
     setParseBtn('正在检查文件大小…', true);
-    probeOnce(url, filename, altUrls).then(function(p){
+    // 探测只用于选路，不让串行的候选探测挡住下载。
+    var timeout;
+    var wait = new Promise(function(resolve){ timeout = setTimeout(function(){resolve(null);}, 350); });
+    Promise.race([probeOnce(url, filename, altUrls), wait]).finally(function(){clearTimeout(timeout);}).then(function(p){
       if (version !== mediaVersion) return;
       checkingSize = false;
       resetParseBtn();
       if(p) showSize(p.size);
       if(p && p.size === null && window.JxVideoSave?.start(p.href, filename, {trigger})) return;
       if(p && (p.size === null || p.size > BIG_DL)){ nativeDownload(p.href, filename); return; }
-      downloadFile(url, filename, altUrls);
+      downloadFile(url, filename, altUrls, p);
     }, function(){ if (version !== mediaVersion) return; checkingSize = false; resetParseBtn(); downloadFile(url, filename, altUrls); });
   }
 
-  function downloadFile(url, filename, altUrls){
+  function downloadFile(url, filename, altUrls, probe){
     // 每个地址先手机直连；直连失败（跨域 / Failed to fetch / 4xx）再走本站 /api/dl 代理，然后才换下一个地址
     var urls = [];
     [url].concat(altUrls || []).forEach(function(u){
@@ -683,8 +693,15 @@ var deviceId = (function(){
       urls.push({ src: u, href: u, via: '直连' });
       if (/^https?:/i.test(u)) urls.push({ src: u, href: dlProxy(u, filename), via: '代理' });
     });
+    // 备用源胜出或大视频可分段时，优先使用实际探测通过的代理地址。
+    var key = JSON.stringify([url, filename, altUrls]);
+    if (_pendingFile && pendingKey === key) return window.__saveFile();
+    if (probe && (probe.href !== dlProxy(url, filename) || (probe.etag && probe.size >= 12 * 1048576))) {
+      var winner = urls.findIndex(function(item){ return item.href === probe.href; });
+      if (winner > 0) urls.unshift(urls.splice(winner, 1)[0]);
+    }
     var idx = 0;
-    var version = changeMedia();
+    var version = changeMedia(key);
     setParseBtn('正在准备下载…', true);
 
     function tryNext(){
@@ -705,7 +722,8 @@ var deviceId = (function(){
       var u = c.href;
       var shortUrl = c.via + ' ' + (c.src.length > 60 ? c.src.substring(0, 60) + '...' : c.src);
       resetDlProg();
-      fetchBlobProgress(u, setDlProg, c.via === '直连' ? { referrerPolicy: 'no-referrer' } : {}).then(function(blob){
+      var hint = probe && probe.href === u ? probe : {};
+      fetchBlobProgress(u, setDlProg, c.via === '直连' ? { referrerPolicy: 'no-referrer' } : {}, /\.mp4$/i.test(filename) ? hint : null).then(function(blob){
         if (version !== mediaVersion) return;
         if (!blob) {
           hideDlProg(); resetParseBtn();
@@ -716,6 +734,7 @@ var deviceId = (function(){
         if (!blob || blob.size < 1024 || /json|html|text\//i.test(blob.type || '')) throw new Error('返回的不是视频');
         hideDlProg();
         resetParseBtn();
+        pendingKey = key;
         __hkSave(blob, filename);
       }).catch(function(e){
         if (version !== mediaVersion) return;
@@ -872,7 +891,7 @@ var deviceId = (function(){
       preview.poster = d.cover || d.origin_cover || '';
       $('dlBtn').onclick = function(){ smartDownload(d.play, fileName(d.id, 'mp4'), d.play_alts, this); };
       // 优先复用本站验证过的大小，缺失时再探测。
-      probeOnce(d.play, fileName(d.id, 'mp4'), d.play_alts, d._verifiedSize).then(function(p){ if(generation === probeVersion && p && result.style.display !== 'none'){ showSize(p.size); if(p.size === null || p.size > BIG_DL) $('iosHint').style.display = 'none'; } }, function(){});
+      probeOnce(d.play, fileName(d.id, 'mp4'), d.play_alts, d._verifiedSize, d._verifiedETag).then(function(p){ if(generation === probeVersion && p && result.style.display !== 'none'){ showSize(p.size); if(p.size === null || p.size > BIG_DL) $('iosHint').style.display = 'none'; } }, function(){});
       if(d.hdplay){
         $('dlHdBtn').style.display = 'block';
         $('dlHdBtn').onclick = function(){ smartDownload(d.hdplay, fileName(d.id + '_hd', 'mp4'), null, this); };

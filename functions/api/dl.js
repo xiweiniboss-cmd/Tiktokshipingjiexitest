@@ -71,7 +71,10 @@ async function handleDl(context) {
     };
     // 转发客户端的 Range（拖进度条 / 断点 / 大小探测都靠它）；格式不对的 Range 直接忽略
     const range = req.headers.get('Range') || '';
-    if (/^bytes=\d*-\d*(,\s*\d*-\d*)*$/.test(range)) upHeaders.Range = range;
+    if (/^bytes=(?:\d+-\d*|-\d+)$/.test(range)) upHeaders.Range = range;
+    upHeaders['Accept-Encoding'] = 'identity';
+    const ifRange = req.headers.get('If-Range');
+    if (upHeaders.Range && ifRange && ifRange.length <= 512) upHeaders['If-Range'] = ifRange;
     // 手动跟随跳转（最多 5 跳），每一跳都重新校验 https + 域名白名单
     // 上游一律用 GET：TikTok CDN（Akamai）对 HEAD 回 503；客户端 HEAD 在下面取消包体，只回响应头
     const r = await fetchAllowedHops(u.toString(), {
@@ -81,12 +84,14 @@ async function handleDl(context) {
     }, hostAllowed);
     if (!r) return new Response('host not allowed', { status: 403 });
     if (r.status === 416) {
+      await r.body?.cancel().catch(()=>{});
       const h416 = new Headers({ 'Cache-Control': 'no-store' });
       const cr = r.headers.get('Content-Range');
       if (cr) h416.set('Content-Range', cr);
       return new Response(null, { status: 416, headers: h416 });
     }
     if (!r.ok || !r.body) {
+      await r.body?.cancel().catch(()=>{});
       // 记下媒体域名和上游状态码，方便在 Cloudflare 日志里看是哪一路给了不可用的直链
       try { console.log(JSON.stringify({ ev: 'tiktok_dl_fail', host: u.hostname, status: r.status })); } catch {}
       return new Response('upstream fetch failed: ' + r.status, { status: 502, headers: { 'X-Upstream-Status': String(r.status) } });
@@ -96,6 +101,9 @@ async function handleDl(context) {
     h.set('Content-Type', r.headers.get('Content-Type') || 'application/octet-stream');
     const len = r.headers.get('Content-Length');
     if (len) h.set('Content-Length', len);
+    for (const key of ['etag', 'last-modified']) {
+      if (r.headers.has(key)) h.set(key, r.headers.get(key));
+    }
     const ar = r.headers.get('Accept-Ranges');
     if (ar) h.set('Accept-Ranges', ar);
     let status = 200;
@@ -110,6 +118,9 @@ async function handleDl(context) {
     h.set('X-Content-Type-Options', 'nosniff');
     if (isHead) {
       try { if (r.body) await r.body.cancel(); } catch {}
+    }
+    if ((r.headers.get('content-encoding') || 'identity').toLowerCase() !== 'identity') {
+      for (const key of ['etag','last-modified','content-length','accept-ranges']) h.delete(key);
     }
     return new Response(isHead ? null : r.body, { status, headers: h });
   } catch (e) {

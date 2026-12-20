@@ -162,3 +162,21 @@ test('same video with a probed backup reopens, switching quality drops its retry
   await flush();
   assert.equal(p.context._pendingFile.name,'hd.mp4');
 });
+
+test('the original download action reopens the completed file, discard removes the reuse key',async()=>{
+  const p=setup(response(),response());
+  p.download();
+  await flush();
+  await p.click('share');
+  p.click('close');
+  p.download();
+  await flush();
+  await p.click('share');
+  assert.equal(p.requests.length,1);
+  assert.equal(p.shared[0],p.shared[1]);
+  p.click('discard');
+  p.download();
+  await flush();
+  assert.equal(p.requests.length,2);
+  assert.equal(p.timers.size,0);
+});
