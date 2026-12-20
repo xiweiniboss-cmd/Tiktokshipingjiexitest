@@ -73,7 +73,7 @@ async function page(t, initial = counts(1), time = '12:00:00') {
   });
 }
 
-const parseTimeoutMs = 210000;
+const parseTimeoutMs = 55000;
 const getQuota = 'GET /api/parse-quota';
 const parse = 'GET /api/parse';
 function pending({ signal }) {
@@ -377,11 +377,11 @@ test('slow server fallback and pending receipt share one deadline without replay
   const response = Promise.withResolvers();
   p.redeem = pending;
   await p.submit(options => Promise.race([response.promise, pending(options)]));
-  await p.tick(150000);
+  await p.tick(35000);
   response.resolve(Response.json({ code: -1, client_fallback: 'tikwm', url: link, receipt: 'once' }));
   await flush();
   const submitted = [getQuota, parse, 'GET https://www.tikwm.com/api/', 'POST /api/parse-quota'];
-  await p.tick(parseTimeoutMs - 150000 - 1);
+  await p.tick(parseTimeoutMs - 35000 - 1);
   assert.deepEqual(p.requests, submitted);
   p.snapshot = counts(2);
   await p.tick(1);

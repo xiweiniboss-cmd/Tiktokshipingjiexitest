@@ -69,7 +69,7 @@
 <link rel="stylesheet" href="/skins.css">
 <link rel="stylesheet" href="/coast.css">
 <script src="/skins.js?v=perf1"></script>
-<script defer src="/video-save.js?v=6"></script>
+<script defer src="/video-save.js?v=8"></script>
 <script defer fetchpriority="high" src="/coast.js?v=perf1"></script>
 <script id="jx-device">
 // 防滥用设备 ID：首次访问时在本机浏览器生成一个随机 UUID，解析时放在请求头 X-Device-Id
@@ -473,7 +473,7 @@ var deviceId = (function(){
     var controller = new AbortController();
     if (videoOptions && window.JxVideoSave?.readVideo) {
       var cancel = cancelRead = function(){ controller.abort(); };
-      try { return await window.JxVideoSave.readVideo(url, controller.signal, onProgress, videoOptions); }
+      try { return await window.JxVideoSave.readVideo(url, controller.signal, onProgress, {...videoOptions,grouped:true}); }
       finally { if (cancelRead === cancel) cancelRead = null; }
     }
     var reader, res, timer, complete = false;
@@ -684,6 +684,7 @@ var deviceId = (function(){
       resetParseBtn();
       if(p) showSize(p.size);
       if(p && p.size === null && window.JxVideoSave?.start(p.href, filename, {trigger})) return;
+      if(p && p.size > BIG_DL && window.JxVideoSave?.large?.(p.href,filename))return;
       if(p && (p.size === null || p.size > BIG_DL)){ window.JxVideoSave?.report?.('native'); nativeDownload(p.href, filename); return; }
       downloadFile(url, filename, altUrls, p);
     }, function(){ if (version !== mediaVersion) return; checkingSize = false; resetParseBtn(); downloadFile(url, filename, altUrls); });
@@ -704,12 +705,14 @@ var deviceId = (function(){
       var winner = urls.findIndex(function(item){ return item.href === probe.href; });
       if (winner > 0) urls.unshift(urls.splice(winner, 1)[0]);
     }
+    var taskStarted=Date.now();
     var idx = 0;
     var version = changeMedia(key);
     setParseBtn('正在准备下载…', true);
 
     function tryNext(){
       if(idx >= urls.length){
+        window.JxVideoSave?.taskResult?.('failed',taskStarted);
         resetParseBtn();
         // 全部直连失败：显示每个地址的具体错误，方便排查
         var preview = $('preview');
@@ -732,7 +735,7 @@ var deviceId = (function(){
         if (!blob) {
           hideDlProg(); resetParseBtn();
           if (!/^https?:/i.test(c.src)) throw new Error('下载地址无效');
-          nativeDownload(dlProxy(c.src, filename), filename);
+          if(!window.JxVideoSave?.large?.(dlProxy(c.src, filename),filename)) nativeDownload(dlProxy(c.src, filename), filename);
           return;
         }
         if (!blob || blob.size < 1024 || /json|html|text\//i.test(blob.type || '')) throw new Error('返回的不是视频');
@@ -740,6 +743,7 @@ var deviceId = (function(){
         resetParseBtn();
         pendingKey = key;
         __hkSave(blob, filename);
+        window.JxVideoSave?.taskResult?.('ready',taskStarted);
       }).catch(function(e){
         if (version !== mediaVersion) return;
         hideDlProg();
@@ -805,7 +809,7 @@ var deviceId = (function(){
     const attempt = quotaSync.begin();
     var reusedParse = false;
     return (globalThis.JxParseFetch || fetch)(apiUrl, { signal: attempt.signal, headers: headers })
-      .then(function(r){ reusedParse = !!r.headers.get('X-Jx-Reuse');
+      .then(function(r){ reusedParse = !!(r.headers.get('X-Jx-Reuse') || r.headers.get('X-Jx-Refreshed'));
         return r.text().then(function(t){
           var j;
           try { j = JSON.parse(t); }
@@ -982,7 +986,7 @@ const quotaSync = (() => {
   }
 
   // 短链与 RapidAPI、双域 TikWM、网页抓取及各通道探测合计约 160 秒，另留浏览器兜底和核销时间。
-  const parseTimeoutMs = 210000;
+  const parseTimeoutMs = 55000;
 
   // 仅在本地校验和人机验证通过后创建。读完响应体之前，结算结果仍未知。
   function begin(controller = new AbortController()) {

@@ -1,4 +1,4 @@
-import { mediaDispatch } from '../../lib/media-dispatch.js';
+import { mediaDispatch, mediaDeadline, mediaTask, mediaRanking, mediaSample } from '../../lib/media-dispatch.js';
 import { ipLimitKey } from '../../lib/security.js';
 import { createFallbackReceipt, rateTake, rateConfirm, turnstileDisabled } from '../../lib/rate-limit.js';
 import { createParseLog, plPass, plMeta } from '../../lib/parse-log.js';
@@ -36,7 +36,7 @@ async function verifyTurnstile(token, secret, request) {
   if (token.length > 2048) return false;
   try {
     const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-      method: 'POST',
+      method: 'POST', signal:AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ secret, response: token, remoteip: request.headers.get('cf-connecting-ip') || '' }),
     });
@@ -114,11 +114,13 @@ async function handleParse(context) {
   const parseIp = context.request.headers.get('cf-connecting-ip') || '';
   const kv = env.FEEDBACK_KV;
   const deviceId = new URL(context.request.url).searchParams.get('deviceId') || '';
-  const rl = await rateTake(env, 'tiktok', parseIp);
+  const task=await mediaTask(context.request,env,context,'tiktok',rawInput);
+  if (task.error) return task.error;
+  const rl = await rateTake(env, 'tiktok', parseIp, undefined, task.renew ? 0 : undefined);
   if (!rl.ok) return parseRateError(rl, json);
   plPass(context.request); // 人机验证 + 冷却 + 每日次数都过了：这次解析才记进 D1 parse_log
   const succeed = async (obj) => {
-    const completed = await rateConfirm(env, rl);
+    const completed = task.renew ? {ok:true} : await rateConfirm(env, rl);
     if (!completed.ok) return parseRateError(completed, json);
     // 预览卡片（allfeedback「解析记录」）：封面 / 标题 / 类型（TikWM 偶尔给 /video/cover/… 相对路径，补成 tikwm.com 绝对地址）
     try {
@@ -129,16 +131,17 @@ async function handleParse(context) {
       if (!cover && typeof imgs[0] === 'string') cover = imgs[0];
       plMeta(context.request, { cover, title: d.title, media: imgs.length ? (imgs.length > 1 ? 'images' : 'image') : 'video' });
     } catch {}
-    if (kv) {
+    if (kv && !task.renew) {
       const stats = recordParseStats(kv, context.request.cf || {}, parseIp, deviceId);
       if (context?.waitUntil) context.waitUntil(stats);
       else await stats;
     }
-    return json(obj);
+    return task.finish(json(obj));
   };
 
   // 「解析成功」不再等于「拿到地址」：视频帖先用小范围 GET 验证候选直链能读到视频数据，
   // 同一通道的地址都读不到就换下一个通道；所有通道都没验证通过时返回 code -2（不算成功、不进成功统计）。
+  const budget=mediaDeadline(30000);
   const tested = new Set();
   const rapid = mediaDispatch(context.request,env,'tiktok','rapid',context);
   const tikwm = mediaDispatch(context.request,env,'tiktok','tikwm',context);
@@ -153,74 +156,67 @@ async function handleParse(context) {
       data.play = media;
       data.play_alts = rest;
     }
-    const ok = await verifyPlayable(data, source, tested);
+    const ok = await verifyPlayable(data, source, tested, budget);
     if (ok) return succeed({ code: 0, msg: 'success', data });
     unverified = true;
     return null;
   };
 
-  // —— 通道1: RapidAPI（独立额度，最优先） ——
-  if (env.RAPIDAPI_KEY) {
+  let tikwmOk=false;
+  const routes = env.RAPIDAPI_KEY ? ['tt_rapid','tt_tikwm','tt_page'] : ['tt_tikwm','tt_page'];
+  const order = await mediaRanking(env,'tiktok',routes);
+  // Each metered route is tried at most once. A healthy response must pass
+  // media validation, not just an HTTP or JSON status check.
+  let invalid=false;
+  for (const route of order) {
+    if (budget.left < 1000) break;
+    const started=Date.now();
+    let passed=false;
     try {
-      const videoId = await resolveVideoId(target);
-      if (videoId) {
-        const data = await fetchRapidApi(env.RAPIDAPI_KEY, videoId, rapid);
-        if (data) {
-          const r = await accept(data, 'rapidapi');
-          if (r) return r;
-        }
-      }
-    } catch (e) {
-      // 继续通道2
-    }
-  }
-
-  // —— 通道2: TikWM（双域名 + 重试） ——
-  const tikwmHosts = ['https://www.tikwm.com/api/', 'https://tikwm.com/api/'];
-  // TikWM 免费接口按来源 IP 限额（每秒 1 次、每天 1 万次）。Cloudflare 的出口 IP 是大家共用的，
-  // 日限额经常一早就被别人用光，这时服务端再重试也没用：标记一下，让浏览器用用户自己的 IP 去调 TikWM。
-  let tikwmOk = false;
-  tikwm: for (const host of tikwmHosts) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const tw = await fetchTikwm(host, target, tikwm);
-        if (tw && tw.code === 0 && tw.data) {
-          tikwmOk = true;
-          const d = tw.data;
-          // TikWM 自家的 /video/media/play/<id>.mp4 会 302 到新签发的 CDN 直链，放进备选。
-          // 不放 wmplay：那是带水印的，页面承诺的是无水印下载。
-          if (d.id && !d.images) {
-            d.play_alts = [...new Set([...(d.play_alts || []), d.hdplay, 'https://www.tikwm.com/video/media/play/' + encodeURIComponent(String(d.id)) + '.mp4'].filter((u) => u && u !== d.play && u !== d.wmplay))];
+      let data, source;
+      if (route==='tt_rapid') {
+        const id=await resolveVideoId(target,budget);
+        if(id && budget.left>1000) data=await fetchRapidApi(env.RAPIDAPI_KEY,id,rapid,budget);
+        source='rapidapi';
+      } else if(route==='tt_page') {
+        data=await scrapeTikTok(target,budget);
+        source='scrape';
+      } else {
+        source='tikwm';
+        for(const host of ['https://www.tikwm.com/api/','https://tikwm.com/api/']) {
+          if (budget.left<1000) break;
+          let tw;
+          try {tw=await fetchTikwm(host,target,tikwm,budget);}
+          catch(e) {
+            if(e.protectedStatus || e.name==='AbortError' || e.name==='TimeoutError') break;
+            continue;
           }
-          const r = await accept(d, 'tikwm');
-          if (r) return r;
-          break tikwm; // 拿到了数据但直链读不到：换通道3，不再重复打 TikWM
+          if (tw?.code===0 && tw.data) {
+            tikwmOk=true;
+            data=tw.data;
+            if (data.id && !data.images) {
+              data.play_alts=[...new Set([...(Array.isArray(data.play_alts)?data.play_alts:[]),data.hdplay,
+                'https://www.tikwm.com/video/media/play/'+encodeURIComponent(String(data.id))+'.mp4']
+                .filter(u=>u && u!==data.play && u!==data.wmplay))];
+            }
+            break;
+          }
+          if (tw?.limited || +tw?.code===429 || /api limit|too many requests/i.test(tw?.msg||'')) break;
+          if (/parsing is failed|invalid/i.test(tw?.msg||'')) { invalid=true; break; }
         }
-        if (tw && (tw.limited || +tw.code === 429 || /api limit.*day|too many requests/i.test(tw.msg || ''))) break tikwm; // 日限额用完：不再重试
-        if (tw && /parsing is failed|invalid/i.test(tw.msg || '')) {
-          if (unverified) break tikwm;
-          // 不再原样透传上游 msg（上游文本不可信），给固定中文提示
-          return json({ code: -1, msg: '解析失败：链接无效，或视频已删除/设为私密' }, 422);
-        }
-      } catch (e) {
-        if (e.protectedStatus || e.name === 'AbortError' || e.name === 'TimeoutError') break tikwm;
       }
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 1200)); // TikWM 大约每秒限 1 次，间隔拉开一点
-    }
+      if (data) {
+        const result=await accept(data,source);
+        if (result) {passed=result.ok;return result;}
+      }
+    } catch { /* The next route shares the remaining deadline. */ }
+    finally {mediaSample(env,context,'tiktok',route,passed,started);}
   }
-
-  // —— 通道3: 直抓 TikTok 页面 ——
-  try {
-    const scraped = await scrapeTikTok(target);
-    if (scraped) {
-      const r = await accept(scraped, 'scrape');
-      if (r) return r;
-    }
-  } catch (e) {}
+  if(invalid && !unverified)return json({code:-1,msg:'解析失败，请确认作品公开且链接有效'},422);
 
   // TikWM 这次没从服务端拿到结果：告诉前端改由浏览器直接调 TikWM（用户自己的 IP，有自己的额度）
   // 浏览器沿用原来的兜底通道，拿到结果后凭一次性凭据确认成功次数。
-  const receipt = tikwmOk ? null : await createFallbackReceipt(env, rl);
+  const receipt = tikwmOk || task.renew ? null : await createFallbackReceipt(env, rl);
   const fallback = receipt ? { client_fallback: 'tikwm', url: target, receipt } : {};
   if (unverified) {
     // 拿到了视频信息，但没有一个下载地址能读到数据：明确报错，别让调用方拿着坏链接去下载
@@ -301,9 +297,9 @@ async function probeMedia(url, timeoutMs, signal) {
 }
 
 // 每条通道的验证总时限：超了就直接换下一条通道，不让用户一直转圈
-const PROBE_BUDGET_MS = 15000;
+const PROBE_BUDGET_MS = 6500;
 // Start a second probe only for a slow first candidate. Never race paid parsers.
-async function verifyPlayable(data, source, tested) {
+async function verifyPlayable(data, source, tested, budget) {
   if (Array.isArray(data.images) && data.images.length) return true;
   const candidates = [...new Set([data.play, ...(Array.isArray(data.play_alts) ? data.play_alts : [])])].filter(v => {
     if (typeof v !== 'string' || v === data.wmplay) return false;
@@ -315,7 +311,7 @@ async function verifyPlayable(data, source, tested) {
   const queue = candidates.filter(u => !tested.has(u)).slice(0,6);
   if (!queue.length) return false;
   const controller = new AbortController();
-  const deadline = Date.now() + PROBE_BUDGET_MS;
+  const deadline = Date.now() + Math.min(budget.left, PROBE_BUDGET_MS);
   let winner, timer;
   const log = [];
   async function lane() {
@@ -350,14 +346,14 @@ async function verifyPlayable(data, source, tested) {
 }
 
 // 从分享链接提取视频 ID（完整链接直接正则，短链取跳转 Location）
-async function resolveVideoId(shareUrl) {
+async function resolveVideoId(shareUrl, budget) {
   // 完整链接：/video/123 或 /photo/123
   let m = shareUrl.match(/\/(video|photo)\/(\d+)/);
   if (m) return m[2];
 
   // 短链：手动跟随一次跳转，读 Location 头
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 12000);
+  const timer = setTimeout(() => ctrl.abort(), budget.limit(4500));
   try {
     const r = await fetch(shareUrl, {
       headers: { 'User-Agent': MOBILE_UA },
@@ -381,9 +377,9 @@ async function resolveVideoId(shareUrl) {
   return null;
 }
 
-async function fetchRapidApi(apiKey, videoId, send) {
+async function fetchRapidApi(apiKey, videoId, send, budget) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20000);
+  const timer = setTimeout(() => ctrl.abort(), budget.limit(8500));
   try {
     const r = await send(
       `https://${RAPID_HOST}/api/post/detail?videoId=${encodeURIComponent(videoId)}`,
@@ -437,9 +433,9 @@ async function fetchRapidApi(apiKey, videoId, send) {
   }
 }
 
-async function fetchTikwm(host, shareUrl, send) {
+async function fetchTikwm(host, shareUrl, send, budget) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000);
+  const timer = setTimeout(() => ctrl.abort(), budget.limit(5500));
   try {
     const r = await send(host + '?url=' + encodeURIComponent(shareUrl), {
       headers: { 'User-Agent': MOBILE_UA },
@@ -456,9 +452,9 @@ async function fetchTikwm(host, shareUrl, send) {
   }
 }
 
-async function scrapeTikTok(shareUrl) {
+async function scrapeTikTok(shareUrl, budget) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20000);
+  const timer = setTimeout(() => ctrl.abort(), budget.limit(7000));
   try {
     const r = await fetch(shareUrl, {
       headers: { 'User-Agent': MOBILE_UA, Accept: 'text/html,application/xhtml+xml' },
