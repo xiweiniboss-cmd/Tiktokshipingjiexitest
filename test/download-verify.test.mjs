@@ -99,3 +99,44 @@ test('only the verified candidate supplies file size; never use the partial body
     assert.equal(j.data._verifiedSize,expected);
   }
 });
+
+test('staggered backup cancels the slow first probe and wins with its own length', async t => {
+  const d1 = sqliteD1();
+  let cancelled = false, active = 0, peak = 0;
+  const jobs = [];
+  t.mock.method(globalThis,'fetch', async (u,init) => {
+    if (u.includes('tikwm.com/api/')) return Response.json({code:0,data:{
+      id:'7123',play:'https://v16m.tiktokcdn.com/slow',hdplay:'https://v16m.tiktokcdn.com/fast'
+    }});
+    peak = Math.max(peak,++active);
+    if (u.endsWith('/slow')) return new Promise((resolve,reject) => {
+      init.signal.addEventListener('abort',()=>{ active--; cancelled=true; reject(init.signal.reason); });
+    });
+    assert.ok(u.endsWith('/fast'));
+    active--;
+    return new Response(new Uint8Array(1024),{status:206,headers:{'content-type':'video/mp4','content-range':'bytes 0-1023/234567'}});
+  });
+  const request=new Request('https://x.pages.dev/api/parse?url='+encodeURIComponent('https://www.tiktok.com/@a/video/7123'),{headers:{'cf-connecting-ip':'198.51.100.11'}});
+  const r = await onRequest({request,env:{TURNSTILE_DISABLED:'1',PARSE_DB:d1},waitUntil:p=>jobs.push(p)});
+  await Promise.all(jobs);
+  const j=await r.json();
+  assert.equal(j.data.play,'https://v16m.tiktokcdn.com/fast');
+  assert.equal(j.data._verifiedSize,234567);
+  assert.ok(cancelled);
+  assert.equal(peak,2);
+  assert.equal(active,0);
+});
+test('HTTP 429 stops retries and disguised error bodies cannot count as success', async () => {
+  let calls=0;
+  const j=await parseWith(sqliteD1(),u=>{
+    if (u.includes('tikwm.com/api/')) { calls++; return new Response('',{status:429}); }
+    return new Response('not available',{status:404});
+  });
+  assert.equal(calls,1);
+  assert.notEqual(j.code,0);
+  const bad=await parseWith(sqliteD1(),u=>{
+    if (u.includes('tikwm.com/api/')) return Response.json({code:0,data:{id:'7123',play:'https://v16m.tiktokcdn.com/bad'}});
+    return new Response('<html>permission denied</html>',{headers:{'content-type':'video/mp4'}});
+  });
+  assert.equal(bad.code,-2);
+});
