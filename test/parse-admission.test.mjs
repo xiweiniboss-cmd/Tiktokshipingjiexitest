@@ -25,6 +25,10 @@ test('域名验证先于配额检查，日限额响应给出剩余等待时间',
   assert.equal(legacy.status, 400);
   assert.equal((await parse()).status, 403);
   assert.equal(db.db.prepare('SELECT count(*) AS n FROM rate_counter').get().n, 0);
+  const denied = new Request(request);
+  denied.headers.set('X-Jx-Task','1');
+  denied.headers.set('X-Jx-Renew',crypto.randomUUID());
+  assert.equal((await parse(denied)).headers.get('X-Jx-Renew-State'),'unconsumed');
   verifiedHost = hostname;
   db.db.prepare('INSERT INTO rate_counter (k,n,last,exp) VALUES (?,100,0,?)')
     .run('tiktok:' + ip + ':2026-12-01', now + 86400000);

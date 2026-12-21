@@ -1,4 +1,4 @@
-import { mediaDispatch, mediaDeadline, mediaTask, mediaRanking, mediaSample } from '../../lib/media-dispatch.js';
+import { mediaUnconsumed, mediaDispatch, mediaDeadline, mediaTask, mediaRanking, mediaSample } from '../../lib/media-dispatch.js';
 import { ipLimitKey } from '../../lib/security.js';
 import { createFallbackReceipt, rateTake, rateConfirm, turnstileDisabled } from '../../lib/rate-limit.js';
 import { createParseLog, plPass, plMeta } from '../../lib/parse-log.js';
@@ -104,10 +104,10 @@ async function handleParse(context) {
   if (!tsSecret && !turnstileDisabled(env)) return json({ code: -1, msg: '人机验证未配置，暂停解析' }, 503);
   if (tsSecret) {
     const tsToken = context.request.headers.get('X-Turnstile-Token') || '';
-    if (!tsToken && new URL(context.request.url).searchParams.has('turnstile')) return json({ code: -1, msg: '请刷新页面后重新完成人机验证' }, 400);
-    if (!tsToken) return json({ code: -1, msg: '请先完成人机验证' }, 400);
+    if (!tsToken && new URL(context.request.url).searchParams.has('turnstile')) return mediaUnconsumed(context.request, json({ code: -1, msg: '请刷新页面后重新完成人机验证' }, 400));
+    if (!tsToken) return mediaUnconsumed(context.request, json({ code: -1, msg: '请先完成人机验证' }, 400));
     const ok = await verifyTurnstile(tsToken, tsSecret, context.request);
-    if (!ok) return json({ code: -1, msg: '人机验证未通过，请重试' }, 403);
+    if (!ok) return mediaUnconsumed(context.request, json({ code: -1, msg: '人机验证未通过，请重试' }, 403));
   }
 
   // 频控：先记录冷却，成功后再计入日额度

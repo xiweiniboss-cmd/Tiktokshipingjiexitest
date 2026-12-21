@@ -103,3 +103,28 @@ test('TikTok 浏览器兜底只有确认成功才扣次，凭据与网络绑定�
   assert.deepEqual(submitted.map(response => response.status).sort(), [200, 409]);
   assert.equal(await used(), 1);
 });
+
+test('TikWM renewal failure never grants a client fallback receipt or a second use', async t=>{
+  t.mock.method(Date,'now',()=>Date.parse(day+'T12:00:00+08:00'));
+  const env = {PARSE_DB:sqliteD1(),TURNSTILE_DISABLED:'1',REDFOX_API_KEY:'mock'};
+  env.PARSE_DB.db.exec('CREATE TABLE media_guard(k TEXT PRIMARY KEY, exp INTEGER NOT NULL)');
+  let calls = 0;
+  t.mock.method(globalThis,'fetch',async target=>{
+    if (!String(target).includes('tikwm.com/api/')) return new Response('',{status:404});
+    calls++;
+    return Response.json(calls===1 ? {code:0,data:{images:['https://p16.tiktokcdn.com/a.jpg']}} : {code:429});
+  });
+  const run = id=>onRequest({env,waitUntil(){},request:new Request(origin+'/api/parse?url='+encodeURIComponent(link),{
+    headers:{'CF-Connecting-IP':ip,'X-Jx-Task':'1',...id && {'X-Jx-Renew':id}}
+  })});
+  const id = (await run()).headers.get('X-Jx-Renew');
+  assert.ok(id);
+  const failed = await run(id);
+  const data = await failed.json();
+  assert.ok(!data.receipt && !data.client_fallback);
+  assert.equal(failed.headers.get('X-Jx-Renew'),null);
+  assert.equal(failed.headers.get('X-Jx-Renew-State'),null);
+  assert.equal((await run(id)).status,409);
+  assert.equal(calls,2);
+  assert.equal(env.PARSE_DB.db.prepare("SELECT n FROM rate_counter WHERE k=?").get('tiktok:'+ip+':'+day).n,1);
+});
