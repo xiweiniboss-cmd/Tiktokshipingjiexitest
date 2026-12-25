@@ -1,4 +1,4 @@
-import { fetchAllowedHops } from '../../lib/security.js';
+import { fetchAllowedHops, safeHttps, mediaHostAllowed } from '../../lib/security.js';
 import { createParseLog } from '../../lib/parse-log.js';
 
 // 被拉黑的 IP / 设备 / 指纹也不能下载（只查黑名单，不记）
@@ -7,26 +7,6 @@ const pl = createParseLog('tiktok');
 // 中转 TikTok CDN 文件并加上 Content-Disposition，iPhone 上会弹出下载提示
 // 仅允许 TikTok 相关域名，防止被当成公开代理滥用。
 // 精确后缀匹配：host 等于某个域名，或以「.域名」结尾（以前用 includes 关键字，tiktok.com.evil.com 也能过）
-const ALLOWED_HOSTS = [
-  'tiktokcdn.com',
-  'tiktokcdn-us.com',
-  'tiktokcdn-eu.com',
-  'tiktokv.com',
-  'tiktokv.us',
-  'tiktokv.eu',
-  'tiktok.com',
-  'tikwm.com',
-  'byteoversea.com',
-  'ibytedtos.com',
-  'ibyteimg.com',
-];
-function hostAllowed(host) {
-  host = String(host || '').toLowerCase().replace(/\.$/, '');
-  if (ALLOWED_HOSTS.some((d) => host === d || host.endsWith('.' + d))) return true;
-  // TikTok 部分视频走 Akamai，域名形如 v16m-default.akamaized.net / v19-webapp.akamaized.net：只放行这种 v<数字> 开头的
-  return /^v\d+[a-z0-9-]*\.akamaized\.net$/.test(host);
-}
-
 export async function onRequest(context) {
   return pl.guard(context.request, context.env || {}, context, () => handleDl(context));
 }
@@ -57,9 +37,8 @@ async function handleDl(context) {
   } catch (e) {
     return new Response('bad url', { status: 400 });
   }
-  if (!/^https?:$/.test(u.protocol)) return new Response('bad protocol', { status: 400 });
-  if (!hostAllowed(u.hostname)) return new Response('host not allowed', { status: 403 });
-  if (u.protocol === 'http:') u.protocol = 'https:';
+  if (!safeHttps(u)) return new Response('bad protocol', { status: 400 });
+  if (!mediaHostAllowed(u.hostname)) return new Response('host not allowed', { status: 403 });
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 90000);
@@ -81,7 +60,7 @@ async function handleDl(context) {
       method: 'GET',
       signal: ctrl.signal,
       headers: upHeaders,
-    }, hostAllowed);
+    }, mediaHostAllowed);
     if (!r) return new Response('host not allowed', { status: 403 });
     if (r.status === 416) {
       await r.body?.cancel().catch(()=>{});
@@ -97,8 +76,13 @@ async function handleDl(context) {
       return new Response('upstream fetch failed: ' + r.status, { status: 502, headers: { 'X-Upstream-Status': String(r.status) } });
     }
 
+    const type = (r.headers.get('Content-Type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    if (!/^(?:(?:video|audio)\/[a-z0-9.+-]+|image\/(?:jpeg|png|webp|gif|avif|heic|heif)|application\/octet-stream)$/.test(type)) {
+      await r.body.cancel().catch(() => {});
+      return new Response('unexpected media type', { status: 502 });
+    }
     const h = new Headers();
-    h.set('Content-Type', r.headers.get('Content-Type') || 'application/octet-stream');
+    h.set('Content-Type', type);
     const len = r.headers.get('Content-Length');
     if (len) h.set('Content-Length', len);
     for (const key of ['etag', 'last-modified']) {

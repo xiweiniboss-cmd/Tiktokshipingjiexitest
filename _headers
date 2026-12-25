@@ -1,0 +1,27 @@
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https://allfeedback.pages.dev https://challenges.cloudflare.com https://tiktokcdn.com https://*.tiktokcdn.com https://tiktokcdn-us.com https://*.tiktokcdn-us.com https://tiktokcdn-eu.com https://*.tiktokcdn-eu.com https://tiktokv.com https://*.tiktokv.com https://tiktokv.us https://*.tiktokv.us https://tiktokv.eu https://*.tiktokv.eu https://tiktok.com https://*.tiktok.com https://tikwm.com https://*.tikwm.com https://byteoversea.com https://*.byteoversea.com https://ibytedtos.com https://*.ibytedtos.com https://ibyteimg.com https://*.ibyteimg.com https://*.akamaized.net; img-src 'self' data: blob: https:; media-src 'self' blob: https:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+
+/fonts/*
+  Cache-Control: public, max-age=604800, stale-while-revalidate=86400
+
+/closure-*.webp
+  Cache-Control: public, max-age=604800, stale-while-revalidate=86400
+
+/closure.webp
+  Cache-Control: public, max-age=604800, stale-while-revalidate=86400
+
+/rossi-*.webp
+  Cache-Control: public, max-age=604800, stale-while-revalidate=86400
+
+/rossi-*.svg
+  Cache-Control: public, max-age=604800, stale-while-revalidate=86400
+
+/closure-walk.svg
+  Cache-Control: public, max-age=604800, stale-while-revalidate=86400
+
+/og.png
+  Cache-Control: public, max-age=604800, stale-while-revalidate=86400

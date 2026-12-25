@@ -1,7 +1,9 @@
+import { normalizeMedia } from '../../media-hosts.js';
+import { recordParseStats } from '../../lib/stats.js';
 import { mediaUnconsumed, mediaDispatch, mediaDeadline, mediaTask, mediaRanking, mediaSample } from '../../lib/media-dispatch.js';
-import { ipLimitKey } from '../../lib/security.js';
+import { safeHttps, mediaHostAllowed, fetchAllowedHops } from '../../lib/security.js';
 import { createFallbackReceipt, rateTake, rateConfirm, turnstileDisabled } from '../../lib/rate-limit.js';
-import { createParseLog, plPass, plMeta } from '../../lib/parse-log.js';
+import { createParseLog, plDevice, plPass, plMeta } from '../../lib/parse-log.js';
 
 // 解析记录 + 拉黑（D1 parse_log，绑定名 PARSE_DB，allfeedback 后台「解析记录」「黑名单」「解析失败」里看）；预览部署不提供解析
 // 只记有效链接：和 handleParse 开头的本地校验同一套判断（空 / 没链接 / 不是 TikTok → 400，不记）
@@ -17,11 +19,14 @@ const RAPID_HOST = 'tiktok-api23.p.rapidapi.com';
 
 // 只认 TikTok 自家域名（解析 hostname 后精确后缀匹配）
 const TIKTOK_PAGE_HOSTS = ['tiktok.com', 'tiktokv.com'];
+function pageHostAllowed(host) {
+  const h = host.toLowerCase().replace(/\.$/, '');
+  return TIKTOK_PAGE_HOSTS.some(d => h === d || h.endsWith('.' + d));
+}
 function isTikTokUrl(u) {
   try {
     const x = new URL(u);
-    const h = x.hostname.toLowerCase().replace(/\.$/, '');
-    return (x.protocol === 'https:' || x.protocol === 'http:') && TIKTOK_PAGE_HOSTS.some((d) => h === d || h.endsWith('.' + d));
+    return safeHttps(x) && pageHostAllowed(x.hostname);
   } catch {
     return false;
   }
@@ -36,19 +41,20 @@ async function verifyTurnstile(token, secret, request) {
   if (token.length > 2048) return false;
   try {
     const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-      method: 'POST', signal:AbortSignal.timeout(10000),
+      method: 'POST', redirect: 'manual', signal:AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ secret, response: token, remoteip: request.headers.get('cf-connecting-ip') || '' }),
     });
     if (!resp.ok) return false;
     const j = await resp.json();
-    return j?.success === true && j.hostname === new URL(request.url).hostname;
+    return j?.success === true && j.hostname === new URL(request.url).hostname && j.action === 'parse';
   } catch {
     return false;
   }
 }
 
 export async function onRequest(context) {
+  if (context.request.method !== 'GET') return new Response(null, {status:405,headers:{Allow:'GET'}});
   const env = context.env || {};
   return pl.wrap(context.request, env, context, () => handleParse(context));
 }
@@ -58,24 +64,6 @@ function parseRateError(rate, json) {
   const response = json({ code: -1, msg: rate.msg }, rate.status);
   if (rate.retryAfter) response.headers.set('Retry-After', String(rate.retryAfter));
   return response;
-}
-
-// 只有非关键统计可在响应后完成。额度和计费仍须同步确认。
-async function recordParseStats(kv, cf, ip, deviceId) {
-  const cc = String(cf.country || 'XX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'XX';
-  const entry = { t: Date.now(), ip, dev: deviceId || '', cc, region: cf.region || '', city: cf.city || '' };
-  async function increment(key) {
-    const current = Number((await kv.get(key)) || 0);
-    await kv.put(key, String(current + 1));
-  }
-  async function history() {
-    const key = 'parsehist_tiktok';
-    const raw = await kv.get(key);
-    let list;
-    try { list = JSON.parse(raw || '[]'); } catch {}
-    await kv.put(key, JSON.stringify([entry, ...(Array.isArray(list) ? list.slice(0, 19) : [])]));
-  }
-  await Promise.allSettled([increment('stats_parse_tiktok'), increment('geoparse_tiktok_' + cc), history()]);
 }
 
 async function handleParse(context) {
@@ -113,10 +101,11 @@ async function handleParse(context) {
   // 频控：先记录冷却，成功后再计入日额度
   const parseIp = context.request.headers.get('cf-connecting-ip') || '';
   const kv = env.FEEDBACK_KV;
-  const deviceId = new URL(context.request.url).searchParams.get('deviceId') || '';
+  const deviceId = plDevice(context.request);
   const task=await mediaTask(context.request,env,context,'tiktok',rawInput);
   if (task.error) return task.error;
-  const rl = await rateTake(env, 'tiktok', parseIp, undefined, task.renew ? 0 : undefined);
+  // A validated, single-use renewal must also work after the last daily slot.
+  const rl = task.renew ? {ok:true} : await rateTake(env, 'tiktok', parseIp);
   if (!rl.ok) return parseRateError(rl, json);
   plPass(context.request); // 人机验证 + 冷却 + 每日次数都过了：这次解析才记进 D1 parse_log
   const succeed = async (obj) => {
@@ -132,7 +121,7 @@ async function handleParse(context) {
       plMeta(context.request, { cover, title: d.title, media: imgs.length ? (imgs.length > 1 ? 'images' : 'image') : 'video' });
     } catch {}
     if (kv && !task.renew) {
-      const stats = recordParseStats(kv, context.request.cf || {}, parseIp, deviceId);
+      const stats = recordParseStats(env, 'tiktok', context.request.cf || {}, parseIp, deviceId);
       if (context?.waitUntil) context.waitUntil(stats);
       else await stats;
     }
@@ -147,6 +136,7 @@ async function handleParse(context) {
   const tikwm = mediaDispatch(context.request,env,'tiktok','tikwm',context);
   let unverified = false;
   const accept = async (data, source) => {
+    normalizeMedia(data, source === 'tikwm');
     data._source = source;
     // 不管 TikWM 接口这次成没成功：只要拿到视频 ID，就把 TikWM 的 /video/media/play/<id>.mp4 放进候选。
     // RapidAPI / 直抓页面给的是要配 cookie 才能读的网页版直链，大概率读不到，所以把它排在最前面。
@@ -157,6 +147,7 @@ async function handleParse(context) {
       data.play_alts = rest;
     }
     const ok = await verifyPlayable(data, source, tested, budget);
+    if (data.hdplay === data.play) delete data.hdplay;
     if (ok) return succeed({ code: 0, msg: 'success', data });
     unverified = true;
     return null;
@@ -194,11 +185,6 @@ async function handleParse(context) {
           if (tw?.code===0 && tw.data) {
             tikwmOk=true;
             data=tw.data;
-            if (data.id && !data.images) {
-              data.play_alts=[...new Set([...(Array.isArray(data.play_alts)?data.play_alts:[]),data.hdplay,
-                'https://www.tikwm.com/video/media/play/'+encodeURIComponent(String(data.id))+'.mp4']
-                .filter(u=>u && u!==data.play && u!==data.wmplay))];
-            }
             break;
           }
           if (tw?.limited || +tw?.code===429 || /api limit|too many requests/i.test(tw?.msg||'')) break;
@@ -229,14 +215,6 @@ async function handleParse(context) {
   }, 503);
 }
 
-// 允许验证 / 代理的媒体域名（与 /api/dl 保持一致）
-const MEDIA_HOSTS = ['tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'tiktokv.com', 'tiktokv.us', 'tiktokv.eu', 'tiktok.com', 'tikwm.com', 'byteoversea.com', 'ibytedtos.com', 'ibyteimg.com'];
-function mediaHostAllowed(host) {
-  host = String(host || '').toLowerCase().replace(/\.$/, '');
-  if (MEDIA_HOSTS.some((d) => host === d || host.endsWith('.' + d))) return true;
-  return /^v\d+[a-z0-9-]*\.akamaized\.net$/.test(host);
-}
-
 // 小范围 GET（只要前 1KB）：2xx 且不是 HTML/JSON 才算能下载。返回 { ok, status, host }
 async function probeMedia(url, timeoutMs, signal) {
   let host = '';
@@ -249,7 +227,7 @@ async function probeMedia(url, timeoutMs, signal) {
     for (let hop = 0; hop <= 5; hop++) {
       const u = new URL(cur);
       host = u.hostname;
-      if (u.protocol !== 'https:' || u.username || u.password || u.port || !mediaHostAllowed(host)) return { ok: false, status: 'host', host };
+      if (!safeHttps(u) || !mediaHostAllowed(host)) return { ok: false, status: 'host', host };
       const r = await fetch(u.toString(), {
         headers: { 'User-Agent': MOBILE_UA, Referer: 'https://www.tiktok.com/', Range: 'bytes=0-1023', 'Accept-Encoding':'identity' },
         redirect: 'manual',
@@ -305,7 +283,7 @@ async function verifyPlayable(data, source, tested, budget) {
     if (typeof v !== 'string' || v === data.wmplay) return false;
     try {
       const u = new URL(v);
-      return u.protocol === 'https:' && !u.port && !u.username && !u.password && mediaHostAllowed(u.hostname);
+      return safeHttps(u) && mediaHostAllowed(u.hostname);
     } catch { return false; }
   });
   const queue = candidates.filter(u => !tested.has(u)).slice(0,6);
@@ -361,9 +339,11 @@ async function resolveVideoId(shareUrl, budget) {
       signal: ctrl.signal,
     });
     const loc = r.headers.get('location') || r.headers.get('Location') || '';
-    if (loc && !isTikTokUrl(new URL(loc, shareUrl).toString())) return null;
-    m = loc.match(/\/(video|photo)\/(\d+)/);
-    if (m) return m[2];
+    if (loc) {
+      await r.body?.cancel().catch(() => {});
+      if (!isTikTokUrl(new URL(loc, shareUrl).toString())) return null;
+      return loc.match(/\/(video|photo)\/(\d+)/)?.[2] || null;
+    }
     // 有些短链返回 200 + JS 跳转，尝试从 body 找
     if (r.ok) {
       const text = await r.text();
@@ -384,6 +364,7 @@ async function fetchRapidApi(apiKey, videoId, send, budget) {
     const r = await send(
       `https://${RAPID_HOST}/api/post/detail?videoId=${encodeURIComponent(videoId)}`,
       {
+        redirect: 'manual',
         headers: {
           'x-rapidapi-key': apiKey,
           'x-rapidapi-host': RAPID_HOST,
@@ -437,7 +418,8 @@ async function fetchTikwm(host, shareUrl, send, budget) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), budget.limit(5500));
   try {
-    const r = await send(host + '?url=' + encodeURIComponent(shareUrl), {
+    const r = await send(host + '?hd=1&url=' + encodeURIComponent(shareUrl), {
+      redirect: 'manual',
       headers: { 'User-Agent': MOBILE_UA },
       signal: ctrl.signal,
     });
@@ -456,12 +438,14 @@ async function scrapeTikTok(shareUrl, budget) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), budget.limit(7000));
   try {
-    const r = await fetch(shareUrl, {
+    const r = await fetchAllowedHops(shareUrl, {
       headers: { 'User-Agent': MOBILE_UA, Accept: 'text/html,application/xhtml+xml' },
-      redirect: 'follow',
       signal: ctrl.signal,
-    });
-    if (!r.ok) throw new Error('tiktok page status ' + r.status);
+    }, pageHostAllowed);
+    if (!r?.ok) {
+      await r?.body?.cancel().catch(() => {});
+      throw new Error('TikTok page unavailable');
+    }
     const html = await r.text();
     const m = html.match(
       /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/

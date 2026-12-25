@@ -17,7 +17,7 @@ test('域名验证先于配额检查，日限额响应给出剩余等待时间',
   let verifiedHost = 'other.example';
   t.mock.method(globalThis, 'fetch', async (endpoint) => {
     assert.equal(String(endpoint), 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
-    return Response.json({ success: true, hostname: verifiedHost });
+    return Response.json({ success: true, hostname: verifiedHost, action:'parse' });
   });
   const legacyUrl = new URL(url);
   legacyUrl.searchParams.set('turnstile', 'legacy');

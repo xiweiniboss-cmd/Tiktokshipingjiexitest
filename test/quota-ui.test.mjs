@@ -1,10 +1,11 @@
+import { normalizeMedia } from '../media-hosts.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { setImmediate as flush } from 'node:timers/promises';
 
-const source = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
 function section(start, end) {
   const from = source.indexOf(start);
   const to = source.indexOf(end, from + start.length);
@@ -13,7 +14,7 @@ function section(start, end) {
 }
 
 // Execute the page's real handlers with isolated DOM, clock and transport.
-const code = section('const quotaSync =', '\n})();') + '\n})();' + section('  function tikwmFromBrowser(', '  /* 本站解析次数 */');
+const code = section('const quotaSync =', '\n})();') + '\n})();' + section('  function tikwmFromBrowser(', '  function renderResult(d){');
 const limit = 30;
 const counts = used => ({ ok: true, limit, used, remaining: limit - used });
 const success = () => Response.json({ code: 0, data: {} });
@@ -44,7 +45,7 @@ async function page(t, initial = counts(1), time = '12:00:00') {
     parseBtn: get('parseBtn'), urlInput: input, resultBox: get('result'), loading: get('loading'),
     hideError: noop, showError: noop, resetParseBtn: noop, setParseBtn: noop,
     API: '/api/parse?url=', result: get('result'),
-    deviceId: '', jxParseHeaders: headers => headers || {}, renderResult() { state.rendered++; },
+    normalizeMedia, jxParseHeaders: headers => headers || {}, renderResult() { state.rendered++; },
     JxTsParse: { token: verify, remove: noop },
     async fetch(url, options = {}) {
       const path = url.split('?')[0];

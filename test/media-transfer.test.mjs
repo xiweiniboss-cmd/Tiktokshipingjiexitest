@@ -33,7 +33,7 @@ test('proxy drops invalid ranges, does not advertise encoded offsets, and handle
   let headers;
   t.mock.method(globalThis,'fetch',async (_,init)=>{
     headers = new Headers(init.headers);
-    return new Response('test',{headers:{ETag:'"v1"','Content-Encoding':'gzip','Content-Length':'4'}});
+    return new Response('test',{headers:{'Content-Type':'video/mp4',ETag:'"v1"','Content-Encoding':'gzip','Content-Length':'4'}});
   });
   const r = await get('bytes=-');
   assert.equal(r.status,200);
