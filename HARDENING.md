@@ -17,3 +17,7 @@
 旧 KV 站群后台已停用。`/dashboard`、`/api/admin/*`、`/api/diag`、`/api/stats-all`、`/api/geo-stats` 和 `/api/parse-history` 返回 410。现有 allfeedback 的在线反馈、解析记录、黑名单和其他站的统计读取继续工作。首页首个配额响应可通过 `?stats=1` 取本站计数，旧版页面仍可访问 `/api/stats`。
 
 静态页面的脚本全部由本站文件和 Cloudflare Turnstile 提供。同步部署 `index.html`、`app.js`、`history.js`、`media-hosts.js` 和 `_headers`，避免旧页面提交缺少 `parse` 用途的令牌。解析下载及每次跳转均核对 HTTPS、域名、端口和凭据。客户端只通过 `X-Device-Id` 发送设备 ID。
+
+## Cloudflare Pages 发布
+
+在项目根目录执行 `node build-pages.mjs`，构建输出目录设为 `dist`。Pages 在根目录单独打包 `functions/` 及其 `lib/` 依赖。静态目录只含前端文件与 `_headers`。

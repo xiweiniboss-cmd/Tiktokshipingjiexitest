@@ -57,7 +57,7 @@ var JiexiHistoryCore = (function(){
     if (!Array.isArray(arr)) return [];
     var out = [], seen = {};
     for (var i = 0; i < arr.length && out.length < MAX; i++) {
-      var c = null; try { c = clean(arr[i], true); } catch (e) { c = null; }
+      var c; try { c = clean(arr[i], true); } catch (e) { c = null; }
       if (c && !seen['u' + c.url]) { seen['u' + c.url] = 1; out.push(c); }
     }
     return out;
@@ -119,7 +119,7 @@ var JiexiHistoryCore = (function(){
   return { MAX: MAX, isHttp: isHttp, firstUrl: firstUrl, esc: esc, clean: clean, probe: probe, load: load, save: save, add: add, remove: remove, fmtTime: fmtTime, renderItems: renderItems };
 })();
 /* JIEXI_HISTORY_CORE_END */
-window.showOriginalWork = function (source, data) {
+window.showOriginalWork = function (source) {
   var box = document.getElementById('result');
   var old = box.querySelector('.original-work');
   if (old) old.remove();

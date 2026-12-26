@@ -583,7 +583,7 @@ window.jxParseHeaders = jxParseHeaders;
         if (op && !op.current()) return;
         renderResult(data);
         try { if (window.JiexiHistory) window.JiexiHistory.add({ url: url, title: data.title, cover: data.cover || data.origin_cover }); } catch(e){}
-        window.showOriginalWork(url, data);
+        window.showOriginalWork(url);
         // 解析成功，本站计数 +1
         try {
           var el = $('parseCount');
