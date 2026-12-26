@@ -1,4 +1,5 @@
 import { fetchAllowedHops, safeHttps, mediaHostAllowed } from '../../lib/security.js';
+import { awaitHeaders, downloadBody, MAX_TRANSFER_BYTES, reserveDownload } from '../../lib/download.js';
 import { createParseLog } from '../../lib/parse-log.js';
 
 // 被拉黑的 IP / 设备 / 指纹也不能下载（只查黑名单，不记）
@@ -13,7 +14,8 @@ export async function onRequest(context) {
 
 // Content-Disposition：filename 给 ASCII 兜底，filename* 给 UTF-8 原名（RFC 6266 / 5987）
 function contentDisposition(type, name) {
-  const raw = String(name || 'download').replace(/[\r\n"\\]/g, '').slice(0, 120) || 'download';
+  const safe = String(name || '').replace(/[\x00-\x1f\x7f"\\/]/g, '');
+  const raw = Array.from(safe).slice(0, 80).join('') || 'download';
   const ascii = raw.replace(/[^\x20-\x7e]/g, '_').replace(/[;%]/g, '_') || 'download';
   const star = encodeURIComponent(raw).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
   return type + '; filename="' + ascii + '"; filename*=UTF-8\'\'' + star;
@@ -28,7 +30,7 @@ async function handleDl(context) {
   const isHead = method === 'HEAD';
   const sp = new URL(req.url).searchParams;
   const target = sp.get('url') || '';
-  const filename = (sp.get('filename') || 'tiktok.mp4').replace(/["\r\n]/g, '').slice(0, 80) || 'tiktok.mp4';
+  const filename = sp.get('filename') || 'tiktok.mp4';
   const inline = sp.get('inline') === '1';
 
   let u;
@@ -40,8 +42,9 @@ async function handleDl(context) {
   if (!safeHttps(u)) return new Response('bad protocol', { status: 400 });
   if (!mediaHostAllowed(u.hostname)) return new Response('host not allowed', { status: 403 });
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 90000);
+  const lease = await reserveDownload(context);
+  if (lease instanceof Response) return lease;
+  let r, streaming = false;
   try {
     const upHeaders = {
       'User-Agent':
@@ -56,21 +59,19 @@ async function handleDl(context) {
     if (upHeaders.Range && ifRange && ifRange.length <= 512) upHeaders['If-Range'] = ifRange;
     // 手动跟随跳转（最多 5 跳），每一跳都重新校验 https + 域名白名单
     // 上游一律用 GET：TikTok CDN（Akamai）对 HEAD 回 503；客户端 HEAD 在下面取消包体，只回响应头
-    const r = await fetchAllowedHops(u.toString(), {
+    r = await awaitHeaders(lease.signal, () => fetchAllowedHops(u.toString(), {
       method: 'GET',
-      signal: ctrl.signal,
+      signal: lease.signal,
       headers: upHeaders,
-    }, mediaHostAllowed);
+    }, host => !lease.signal.aborted && mediaHostAllowed(host)));
     if (!r) return new Response('host not allowed', { status: 403 });
     if (r.status === 416) {
-      await r.body?.cancel().catch(()=>{});
       const h416 = new Headers({ 'Cache-Control': 'no-store' });
       const cr = r.headers.get('Content-Range');
       if (cr) h416.set('Content-Range', cr);
       return new Response(null, { status: 416, headers: h416 });
     }
-    if (!r.ok || !r.body) {
-      await r.body?.cancel().catch(()=>{});
+    if (![200, 206].includes(r.status) || (!isHead && !r.body)) {
       // 记下媒体域名和上游状态码，方便在 Cloudflare 日志里看是哪一路给了不可用的直链
       try { console.log(JSON.stringify({ ev: 'tiktok_dl_fail', host: u.hostname, status: r.status })); } catch {}
       return new Response('upstream fetch failed: ' + r.status, { status: 502, headers: { 'X-Upstream-Status': String(r.status) } });
@@ -78,13 +79,14 @@ async function handleDl(context) {
 
     const type = (r.headers.get('Content-Type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
     if (!/^(?:(?:video|audio)\/[a-z0-9.+-]+|image\/(?:jpeg|png|webp|gif|avif|heic|heif)|application\/octet-stream)$/.test(type)) {
-      await r.body.cancel().catch(() => {});
       return new Response('unexpected media type', { status: 502 });
     }
     const h = new Headers();
     h.set('Content-Type', type);
     const len = r.headers.get('Content-Length');
-    if (len) h.set('Content-Length', len);
+    if (len !== null && !/^\d+$/.test(len)) return new Response('invalid length', { status: 502 });
+    if (Number(len) > MAX_TRANSFER_BYTES) return new Response('file too large', { status: 413 });
+    if (len !== null) h.set('Content-Length', len);
     for (const key of ['etag', 'last-modified']) {
       if (r.headers.has(key)) h.set(key, r.headers.get(key));
     }
@@ -100,16 +102,22 @@ async function handleDl(context) {
     h.set('Content-Disposition', contentDisposition(inline ? 'inline' : 'attachment', filename));
     h.set('Cache-Control', 'no-store');
     h.set('X-Content-Type-Options', 'nosniff');
-    if (isHead) {
-      try { if (r.body) await r.body.cancel(); } catch {}
-    }
-    if ((r.headers.get('content-encoding') || 'identity').toLowerCase() !== 'identity') {
+    const identity = (r.headers.get('content-encoding') || 'identity').toLowerCase() === 'identity';
+    if (!identity) {
+      if (status === 206) return new Response('encoded range', { status: 502 });
       for (const key of ['etag','last-modified','content-length','accept-ranges']) h.delete(key);
     }
-    return new Response(isHead ? null : r.body, { status, headers: h });
-  } catch (e) {
-    return new Response('proxy error', { status: 502 });
+    const size = identity && len !== null ? Number(len) : null;
+    const body = isHead ? null : downloadBody(r.body, size, lease);
+    const result = new Response(body, { status, headers: h });
+    streaming = !isHead;
+    return result;
+  } catch {
+    return new Response('proxy error', { status: lease.signal.aborted ? 504 : 502 });
   } finally {
-    clearTimeout(timer);
+    if (!streaming) {
+      lease.release();
+      r?.body?.cancel().catch(() => {});
+    }
   }
 }

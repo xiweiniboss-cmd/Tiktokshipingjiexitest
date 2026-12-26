@@ -1,7 +1,10 @@
+import { sqliteD1, testRequest } from './helpers/d1.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {onRequest} from '../functions/api/dl.js';
-const dispatch = request => onRequest({request, env:{}, waitUntil(){}});
+const db = sqliteD1();
+test.after(() => db.db.close());
+const dispatch = request => onRequest({request:testRequest(request), env:{PARSE_DB:db}, waitUntil(){}});
 
 const source = 'https://v.tiktokcdn.com/test.mp4';
 const url = new URL('https://example.com/api/dl?download=1');

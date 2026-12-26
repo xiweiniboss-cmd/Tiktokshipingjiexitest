@@ -60,6 +60,8 @@ function jxParseHeaders(h) {
   if (jxDeviceFp) h['X-Device-Fp'] = jxDeviceFp;
   return h;
 }
+// pet-chat.js is a classic script and cannot access module-scoped functions.
+window.jxParseHeaders = jxParseHeaders;
 (function(){
   "use strict";
   var $ = function(id){ return document.getElementById(id); };
