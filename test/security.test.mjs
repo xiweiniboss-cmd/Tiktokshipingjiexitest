@@ -138,3 +138,19 @@ test('API and browser normalize malformed TikWM lists and reject unsafe candidat
   assert.ok(!data.hdplay && !data.cover);
   assert.deepEqual(normalizeMedia({images:['/img',null,'http://www.tiktok.com/p']},true).images, ['https://www.tikwm.com/img']);
 });
+
+test('TikTok forwards the share URL without closing punctuation or captions', async t => {
+  const url = 'https://www.tiktok.com/@nasa/video/7675478347278863629?lang=en&x=a%2Bb';
+  const forwarded = [];
+  t.mock.method(globalThis, 'fetch', async target => {
+    const u = new URL(target);
+    if (u.pathname === '/api/') {
+      forwarded.push(u.searchParams.get('url'));
+      return Response.json({code:0, data:{id:'7675478347278863629', play:'/test.mp4'}});
+    }
+    return new Response(new Uint8Array(1024), {status:206,headers:{'Content-Type':'video/mp4'}});
+  });
+  const response = await parse(context(profile(t), '分享【' + url + '】，点开试试'));
+  assert.equal(response.status,200);
+  assert.deepEqual(forwarded,[url]);
+});
