@@ -33,9 +33,15 @@ function isTikTokUrl(u) {
 }
 // 从整段分享文字里抽出第一条 http(s) 链接（和其他站一致），去掉结尾的中英文标点
 function extractFirstLink(text) {
-  const m = String(text || '').match(/https?:\/\/[^\s"'<>]+/i);
-  if (!m) return '';
-  return m[0].replace(/[),.;!?\]}>»」』】，。；：？！）、]+$/, '');
+  // Keep the entire authority for host validation. Only split captions after it.
+  const match = String(text || '').match(/https?:\/\/[^\s"'<>/?#]+(?:[/?#][^\s"'<>，。；：？！）、】」』》〉”’…]*)?/i);
+  if (!match) return '';
+  let link = match[0].replace(/[.,;!?\]}>»]+$/, '');
+  if (link.endsWith(')')) {
+    const extra = (link.match(/\)/g) || []).length - (link.match(/\(/g) || []).length;
+    if (extra > 0) link = link.replace(/\)+$/, tail => tail.slice(extra));
+  }
+  return link;
 }
 async function verifyTurnstile(token, secret, request) {
   if (token.length > 2048) return false;
