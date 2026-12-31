@@ -21,6 +21,26 @@ function contentDisposition(type, name) {
   return type + '; filename="' + ascii + '"; filename*=UTF-8\'\'' + star;
 }
 
+// BEGIN shared/backend/media-range.js
+// A decompressed 206 or an unrelated slice cannot be appended to a local file.
+// Accept a shorter prefix of the requested interval (some CDNs cap each part).
+function validMediaPart(response, request) {
+  const headers = response.headers;
+  if ((headers.get('Content-Encoding') || 'identity').toLowerCase() !== 'identity') return false;
+  const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(headers.get('Content-Range') || '');
+  const wanted = /^bytes=(\d*)-(\d*)$/i.exec(request.headers.get('Range') || '');
+  if (!actual || !wanted || !(wanted[1] || wanted[2])) return false;
+  const start = Number(actual[1]), end = Number(actual[2]);
+  const total = actual[3] === '*' ? null : Number(actual[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end) return false;
+  if (total !== null && (!Number.isSafeInteger(total) || end >= total)) return false;
+  const length = headers.get('Content-Length');
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) !== end - start + 1)) return false;
+  if (wanted[1]) return start === Number(wanted[1]) && (!wanted[2] || end <= Number(wanted[2]));
+  return total !== null && start === Math.max(0, total - Number(wanted[2])) && end === total - 1;
+}
+// END shared/backend/media-range.js
+
 async function handleDl(context) {
   const req = context.request;
   const method = req.method;
@@ -92,11 +112,10 @@ async function handleDl(context) {
     }
     const ar = r.headers.get('Accept-Ranges');
     if (ar) h.set('Accept-Ranges', ar);
-    let status = 200;
-    if (r.status === 206) {
-      status = 206;
-      const cr = r.headers.get('Content-Range');
-      if (cr) h.set('Content-Range', cr);
+    const status = r.status;
+    if (status === 206) {
+      if (!validMediaPart(r, req)) return new Response('invalid range', { status: 502 });
+      h.set('Content-Range', r.headers.get('Content-Range'));
       h.set('Accept-Ranges', 'bytes');
     }
     h.set('Content-Disposition', contentDisposition(inline ? 'inline' : 'attachment', filename));
@@ -104,7 +123,6 @@ async function handleDl(context) {
     h.set('X-Content-Type-Options', 'nosniff');
     const identity = (r.headers.get('content-encoding') || 'identity').toLowerCase() === 'identity';
     if (!identity) {
-      if (status === 206) return new Response('encoded range', { status: 502 });
       for (const key of ['etag','last-modified','content-length','accept-ranges']) h.delete(key);
     }
     const size = identity && len !== null ? Number(len) : null;
